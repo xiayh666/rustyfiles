@@ -1,0 +1,463 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index b45d6e1..c9178d1 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -71,7 +71,6 @@ dependencies = [
+ [[package]]
+ name = "accesskit_windows"
+ version = "0.35.3"
+-source = "git+https://github.com/gelenmedya/rf-gpui?rev=53f1ec86814bedabd8a926401a0db8a3b95e85cd#53f1ec86814bedabd8a926401a0db8a3b95e85cd"
+ dependencies = [
+  "accesskit",
+  "accesskit_consumer",
+@@ -2149,7 +2148,6 @@ dependencies = [
+ [[package]]
+ name = "filmcraft-aac"
+ version = "0.8.0"
+-source = "git+https://github.com/storytold/filmcraft?rev=c2f65871e998cca4700a74dbcf9348cab51fb06b#c2f65871e998cca4700a74dbcf9348cab51fb06b"
+ dependencies = [
+  "filmcraft-bitstream",
+  "thiserror 2.0.21",
+@@ -2158,7 +2156,6 @@ dependencies = [
+ [[package]]
+ name = "filmcraft-ac3"
+ version = "0.8.0"
+-source = "git+https://github.com/storytold/filmcraft?rev=c2f65871e998cca4700a74dbcf9348cab51fb06b#c2f65871e998cca4700a74dbcf9348cab51fb06b"
+ dependencies = [
+  "thiserror 2.0.21",
+ ]
+@@ -2166,7 +2163,6 @@ dependencies = [
+ [[package]]
+ name = "filmcraft-apv"
+ version = "0.8.0"
+-source = "git+https://github.com/storytold/filmcraft?rev=c2f65871e998cca4700a74dbcf9348cab51fb06b#c2f65871e998cca4700a74dbcf9348cab51fb06b"
+ dependencies = [
+  "filmcraft-bitstream",
+  "rayon",
+@@ -2176,7 +2172,6 @@ dependencies = [
+ [[package]]
+ name = "filmcraft-av1"
+ version = "0.8.0"
+-source = "git+https://github.com/storytold/filmcraft?rev=c2f65871e998cca4700a74dbcf9348cab51fb06b#c2f65871e998cca4700a74dbcf9348cab51fb06b"
+ dependencies = [
+  "filmcraft-bitstream",
+  "rayon",
+@@ -2186,17 +2181,14 @@ dependencies = [
+ [[package]]
+ name = "filmcraft-avi"
+ version = "0.8.0"
+-source = "git+https://github.com/storytold/filmcraft?rev=c2f65871e998cca4700a74dbcf9348cab51fb06b#c2f65871e998cca4700a74dbcf9348cab51fb06b"
+
+ [[package]]
+ name = "filmcraft-bitstream"
+ version = "0.8.0"
+-source = "git+https://github.com/storytold/filmcraft?rev=c2f65871e998cca4700a74dbcf9348cab51fb06b#c2f65871e998cca4700a74dbcf9348cab51fb06b"
+
+ [[package]]
+ name = "filmcraft-codecs"
+ version = "0.8.0"
+-source = "git+https://github.com/storytold/filmcraft?rev=c2f65871e998cca4700a74dbcf9348cab51fb06b#c2f65871e998cca4700a74dbcf9348cab51fb06b"
+ dependencies = [
+  "filmcraft-aac",
+  "filmcraft-ac3",
+@@ -2233,7 +2225,6 @@ dependencies = [
+ [[package]]
+ name = "filmcraft-color"
+ version = "0.8.0"
+-source = "git+https://github.com/storytold/filmcraft?rev=c2f65871e998cca4700a74dbcf9348cab51fb06b#c2f65871e998cca4700a74dbcf9348cab51fb06b"
+ dependencies = [
+  "serde",
+ ]
+@@ -2241,7 +2232,6 @@ dependencies = [
+ [[package]]
+ name = "filmcraft-dng"
+ version = "0.8.0"
+-source = "git+https://github.com/storytold/filmcraft?rev=c2f65871e998cca4700a74dbcf9348cab51fb06b#c2f65871e998cca4700a74dbcf9348cab51fb06b"
+ dependencies = [
+  "rayon",
+  "thiserror 2.0.21",
+@@ -2250,7 +2240,6 @@ dependencies = [
+ [[package]]
+ name = "filmcraft-dnx"
+ version = "0.8.0"
+-source = "git+https://github.com/storytold/filmcraft?rev=c2f65871e998cca4700a74dbcf9348cab51fb06b#c2f65871e998cca4700a74dbcf9348cab51fb06b"
+ dependencies = [
+  "filmcraft-bitstream",
+  "rayon",
+@@ -2260,7 +2249,6 @@ dependencies = [
+ [[package]]
+ name = "filmcraft-frame"
+ version = "0.8.0"
+-source = "git+https://github.com/storytold/filmcraft?rev=c2f65871e998cca4700a74dbcf9348cab51fb06b#c2f65871e998cca4700a74dbcf9348cab51fb06b"
+ dependencies = [
+  "filmcraft-color",
+  "filmcraft-time",
+@@ -2271,7 +2259,6 @@ dependencies = [
+ [[package]]
+ name = "filmcraft-h264"
+ version = "0.8.0"
+-source = "git+https://github.com/storytold/filmcraft?rev=c2f65871e998cca4700a74dbcf9348cab51fb06b#c2f65871e998cca4700a74dbcf9348cab51fb06b"
+ dependencies = [
+  "filmcraft-bitstream",
+  "rayon",
+@@ -2281,7 +2268,6 @@ dependencies = [
+ [[package]]
+ name = "filmcraft-hevc"
+ version = "0.8.0"
+-source = "git+https://github.com/storytold/filmcraft?rev=c2f65871e998cca4700a74dbcf9348cab51fb06b#c2f65871e998cca4700a74dbcf9348cab51fb06b"
+ dependencies = [
+  "filmcraft-bitstream",
+  "rayon",
+@@ -2291,7 +2277,6 @@ dependencies = [
+ [[package]]
+ name = "filmcraft-isobmff"
+ version = "0.8.0"
+-source = "git+https://github.com/storytold/filmcraft?rev=c2f65871e998cca4700a74dbcf9348cab51fb06b#c2f65871e998cca4700a74dbcf9348cab51fb06b"
+ dependencies = [
+  "filmcraft-bitstream",
+  "thiserror 2.0.21",
+@@ -2300,12 +2285,10 @@ dependencies = [
+ [[package]]
+ name = "filmcraft-matroska"
+ version = "0.8.0"
+-source = "git+https://github.com/storytold/filmcraft?rev=c2f65871e998cca4700a74dbcf9348cab51fb06b#c2f65871e998cca4700a74dbcf9348cab51fb06b"
+
+ [[package]]
+ name = "filmcraft-media"
+ version = "0.8.0"
+-source = "git+https://github.com/storytold/filmcraft?rev=c2f65871e998cca4700a74dbcf9348cab51fb06b#c2f65871e998cca4700a74dbcf9348cab51fb06b"
+ dependencies = [
+  "filmcraft-color",
+  "filmcraft-dng",
+@@ -2320,7 +2303,6 @@ dependencies = [
+ [[package]]
+ name = "filmcraft-mpa"
+ version = "0.8.0"
+-source = "git+https://github.com/storytold/filmcraft?rev=c2f65871e998cca4700a74dbcf9348cab51fb06b#c2f65871e998cca4700a74dbcf9348cab51fb06b"
+ dependencies = [
+  "filmcraft-bitstream",
+  "thiserror 2.0.21",
+@@ -2329,7 +2311,6 @@ dependencies = [
+ [[package]]
+ name = "filmcraft-mpeg2v"
+ version = "0.8.0"
+-source = "git+https://github.com/storytold/filmcraft?rev=c2f65871e998cca4700a74dbcf9348cab51fb06b#c2f65871e998cca4700a74dbcf9348cab51fb06b"
+ dependencies = [
+  "rayon",
+  "thiserror 2.0.21",
+@@ -2338,7 +2319,6 @@ dependencies = [
+ [[package]]
+ name = "filmcraft-mpegts"
+ version = "0.8.0"
+-source = "git+https://github.com/storytold/filmcraft?rev=c2f65871e998cca4700a74dbcf9348cab51fb06b#c2f65871e998cca4700a74dbcf9348cab51fb06b"
+ dependencies = [
+  "thiserror 2.0.21",
+ ]
+@@ -2346,22 +2326,18 @@ dependencies = [
+ [[package]]
+ name = "filmcraft-mxf"
+ version = "0.8.0"
+-source = "git+https://github.com/storytold/filmcraft?rev=c2f65871e998cca4700a74dbcf9348cab51fb06b#c2f65871e998cca4700a74dbcf9348cab51fb06b"
+
+ [[package]]
+ name = "filmcraft-ogg"
+ version = "0.8.0"
+-source = "git+https://github.com/storytold/filmcraft?rev=c2f65871e998cca4700a74dbcf9348cab51fb06b#c2f65871e998cca4700a74dbcf9348cab51fb06b"
+
+ [[package]]
+ name = "filmcraft-opus"
+ version = "0.8.0"
+-source = "git+https://github.com/storytold/filmcraft?rev=c2f65871e998cca4700a74dbcf9348cab51fb06b#c2f65871e998cca4700a74dbcf9348cab51fb06b"
+
+ [[package]]
+ name = "filmcraft-prores"
+ version = "0.8.0"
+-source = "git+https://github.com/storytold/filmcraft?rev=c2f65871e998cca4700a74dbcf9348cab51fb06b#c2f65871e998cca4700a74dbcf9348cab51fb06b"
+ dependencies = [
+  "filmcraft-bitstream",
+  "rayon",
+@@ -2371,7 +2347,6 @@ dependencies = [
+ [[package]]
+ name = "filmcraft-time"
+ version = "0.8.0"
+-source = "git+https://github.com/storytold/filmcraft?rev=c2f65871e998cca4700a74dbcf9348cab51fb06b#c2f65871e998cca4700a74dbcf9348cab51fb06b"
+ dependencies = [
+  "serde",
+ ]
+@@ -2379,7 +2354,6 @@ dependencies = [
+ [[package]]
+ name = "filmcraft-vp8"
+ version = "0.8.0"
+-source = "git+https://github.com/storytold/filmcraft?rev=c2f65871e998cca4700a74dbcf9348cab51fb06b#c2f65871e998cca4700a74dbcf9348cab51fb06b"
+ dependencies = [
+  "thiserror 2.0.21",
+ ]
+@@ -2387,7 +2361,6 @@ dependencies = [
+ [[package]]
+ name = "filmcraft-vp9"
+ version = "0.8.0"
+-source = "git+https://github.com/storytold/filmcraft?rev=c2f65871e998cca4700a74dbcf9348cab51fb06b#c2f65871e998cca4700a74dbcf9348cab51fb06b"
+ dependencies = [
+  "filmcraft-bitstream",
+  "rayon",
+@@ -2852,7 +2825,6 @@ dependencies = [
+ [[package]]
+ name = "gpui"
+ version = "0.3.0"
+-source = "git+https://github.com/gelenmedya/rf-gpui?rev=53f1ec86814bedabd8a926401a0db8a3b95e85cd#53f1ec86814bedabd8a926401a0db8a3b95e85cd"
+ dependencies = [
+  "accesskit",
+  "anyhow",
+@@ -2916,7 +2888,6 @@ dependencies = [
+ [[package]]
+ name = "gpui-macros"
+ version = "0.3.0"
+-source = "git+https://github.com/gelenmedya/rf-gpui?rev=53f1ec86814bedabd8a926401a0db8a3b95e85cd#53f1ec86814bedabd8a926401a0db8a3b95e85cd"
+ dependencies = [
+  "heck",
+  "proc-macro2",
+@@ -2927,7 +2898,6 @@ dependencies = [
+ [[package]]
+ name = "gpui_derive_refineable"
+ version = "0.3.0"
+-source = "git+https://github.com/gelenmedya/rf-gpui?rev=53f1ec86814bedabd8a926401a0db8a3b95e85cd#53f1ec86814bedabd8a926401a0db8a3b95e85cd"
+ dependencies = [
+  "proc-macro2",
+  "quote",
+@@ -2937,7 +2907,6 @@ dependencies = [
+ [[package]]
+ name = "gpui_http_client"
+ version = "0.3.0"
+-source = "git+https://github.com/gelenmedya/rf-gpui?rev=53f1ec86814bedabd8a926401a0db8a3b95e85cd#53f1ec86814bedabd8a926401a0db8a3b95e85cd"
+ dependencies = [
+  "anyhow",
+  "bytes",
+@@ -2953,7 +2922,6 @@ dependencies = [
+ [[package]]
+ name = "gpui_platform"
+ version = "0.3.0"
+-source = "git+https://github.com/gelenmedya/rf-gpui?rev=53f1ec86814bedabd8a926401a0db8a3b95e85cd#53f1ec86814bedabd8a926401a0db8a3b95e85cd"
+ dependencies = [
+  "anyhow",
+  "console_error_panic_hook",
+@@ -2968,7 +2936,6 @@ dependencies = [
+ [[package]]
+ name = "gpui_platform_apple"
+ version = "0.3.0"
+-source = "git+https://github.com/gelenmedya/rf-gpui?rev=53f1ec86814bedabd8a926401a0db8a3b95e85cd#53f1ec86814bedabd8a926401a0db8a3b95e85cd"
+ dependencies = [
+  "anyhow",
+  "async-task",
+@@ -3000,7 +2967,6 @@ dependencies = [
+ [[package]]
+ name = "gpui_platform_ios"
+ version = "0.3.0"
+-source = "git+https://github.com/gelenmedya/rf-gpui?rev=53f1ec86814bedabd8a926401a0db8a3b95e85cd#53f1ec86814bedabd8a926401a0db8a3b95e85cd"
+ dependencies = [
+  "anyhow",
+  "block2 0.6.2",
+@@ -3022,7 +2988,6 @@ dependencies = [
+ [[package]]
+ name = "gpui_platform_linux"
+ version = "0.3.0"
+-source = "git+https://github.com/gelenmedya/rf-gpui?rev=53f1ec86814bedabd8a926401a0db8a3b95e85cd#53f1ec86814bedabd8a926401a0db8a3b95e85cd"
+ dependencies = [
+  "accesskit",
+  "accesskit_unix",
+@@ -3064,7 +3029,6 @@ dependencies = [
+ [[package]]
+ name = "gpui_platform_macos"
+ version = "0.3.0"
+-source = "git+https://github.com/gelenmedya/rf-gpui?rev=53f1ec86814bedabd8a926401a0db8a3b95e85cd#53f1ec86814bedabd8a926401a0db8a3b95e85cd"
+ dependencies = [
+  "accesskit",
+  "accesskit_macos",
+@@ -3104,7 +3068,6 @@ dependencies = [
+ [[package]]
+ name = "gpui_platform_web"
+ version = "0.3.0"
+-source = "git+https://github.com/gelenmedya/rf-gpui?rev=53f1ec86814bedabd8a926401a0db8a3b95e85cd#53f1ec86814bedabd8a926401a0db8a3b95e85cd"
+ dependencies = [
+  "anyhow",
+  "async-channel",
+@@ -3133,7 +3096,6 @@ dependencies = [
+ [[package]]
+ name = "gpui_platform_windows"
+ version = "0.3.0"
+-source = "git+https://github.com/gelenmedya/rf-gpui?rev=53f1ec86814bedabd8a926401a0db8a3b95e85cd#53f1ec86814bedabd8a926401a0db8a3b95e85cd"
+ dependencies = [
+  "accesskit",
+  "accesskit_windows",
+@@ -3165,7 +3127,6 @@ dependencies = [
+ [[package]]
+ name = "gpui_refineable"
+ version = "0.3.0"
+-source = "git+https://github.com/gelenmedya/rf-gpui?rev=53f1ec86814bedabd8a926401a0db8a3b95e85cd#53f1ec86814bedabd8a926401a0db8a3b95e85cd"
+ dependencies = [
+  "gpui_derive_refineable",
+ ]
+@@ -3173,7 +3134,6 @@ dependencies = [
+ [[package]]
+ name = "gpui_renderer_d3d11"
+ version = "0.3.0"
+-source = "git+https://github.com/gelenmedya/rf-gpui?rev=53f1ec86814bedabd8a926401a0db8a3b95e85cd#53f1ec86814bedabd8a926401a0db8a3b95e85cd"
+ dependencies = [
+  "anyhow",
+  "etagere",
+@@ -3189,7 +3149,6 @@ dependencies = [
+ [[package]]
+ name = "gpui_renderer_metal"
+ version = "0.3.0"
+-source = "git+https://github.com/gelenmedya/rf-gpui?rev=53f1ec86814bedabd8a926401a0db8a3b95e85cd#53f1ec86814bedabd8a926401a0db8a3b95e85cd"
+ dependencies = [
+  "anyhow",
+  "block2 0.6.2",
+@@ -3211,7 +3170,6 @@ dependencies = [
+ [[package]]
+ name = "gpui_renderer_wgpu"
+ version = "0.3.0"
+-source = "git+https://github.com/gelenmedya/rf-gpui?rev=53f1ec86814bedabd8a926401a0db8a3b95e85cd#53f1ec86814bedabd8a926401a0db8a3b95e85cd"
+ dependencies = [
+  "anyhow",
+  "bytemuck",
+@@ -3238,7 +3196,6 @@ dependencies = [
+ [[package]]
+ name = "gpui_scheduler"
+ version = "0.3.0"
+-source = "git+https://github.com/gelenmedya/rf-gpui?rev=53f1ec86814bedabd8a926401a0db8a3b95e85cd#53f1ec86814bedabd8a926401a0db8a3b95e85cd"
+ dependencies = [
+  "async-task",
+  "backtrace",
+@@ -3253,7 +3210,6 @@ dependencies = [
+ [[package]]
+ name = "gpui_shared_string"
+ version = "0.3.0"
+-source = "git+https://github.com/gelenmedya/rf-gpui?rev=53f1ec86814bedabd8a926401a0db8a3b95e85cd#53f1ec86814bedabd8a926401a0db8a3b95e85cd"
+ dependencies = [
+  "schemars",
+  "serde",
+@@ -3263,7 +3219,6 @@ dependencies = [
+ [[package]]
+ name = "gpui_sum_tree"
+ version = "0.3.0"
+-source = "git+https://github.com/gelenmedya/rf-gpui?rev=53f1ec86814bedabd8a926401a0db8a3b95e85cd#53f1ec86814bedabd8a926401a0db8a3b95e85cd"
+ dependencies = [
+  "heapless 0.9.4",
+  "rayon",
+@@ -3272,7 +3227,6 @@ dependencies = [
+ [[package]]
+ name = "gpui_util"
+ version = "0.3.0"
+-source = "git+https://github.com/gelenmedya/rf-gpui?rev=53f1ec86814bedabd8a926401a0db8a3b95e85cd#53f1ec86814bedabd8a926401a0db8a3b95e85cd"
+ dependencies = [
+  "anyhow",
+  "log",
+@@ -9810,7 +9764,6 @@ checksum = "083a6e8d274c0502e7dc9b37f9bc26fdaf666efc9002c38815ea50d19a179aac"
+ [[package]]
+ name = "xim-ctext"
+ version = "0.3.0"
+-source = "git+https://github.com/zed-industries/xim-rs.git?rev=16f35a2c881b815a2b6cdfd6687988e84f8447d8#16f35a2c881b815a2b6cdfd6687988e84f8447d8"
+ dependencies = [
+  "encoding_rs",
+ ]
+@@ -9818,7 +9771,6 @@ dependencies = [
+ [[package]]
+ name = "xim-parser"
+ version = "0.2.1"
+-source = "git+https://github.com/zed-industries/xim-rs.git?rev=16f35a2c881b815a2b6cdfd6687988e84f8447d8#16f35a2c881b815a2b6cdfd6687988e84f8447d8"
+ dependencies = [
+  "bitflags 2.13.2",
+ ]
+@@ -10105,7 +10057,6 @@ dependencies = [
+ [[package]]
+ name = "zed-font-kit"
+ version = "0.14.1-zed"
+-source = "git+https://github.com/zed-industries/font-kit?rev=94b0f28166665e8fd2f53ff6d268a14955c82269#94b0f28166665e8fd2f53ff6d268a14955c82269"
+ dependencies = [
+  "bitflags 2.13.2",
+  "byteorder",
+@@ -10129,7 +10080,6 @@ dependencies = [
+ [[package]]
+ name = "zed-xim"
+ version = "0.4.0-zed"
+-source = "git+https://github.com/zed-industries/xim-rs.git?rev=16f35a2c881b815a2b6cdfd6687988e84f8447d8#16f35a2c881b815a2b6cdfd6687988e84f8447d8"
+ dependencies = [
+  "ahash",
+  "hashbrown 0.14.5",
+@@ -10437,4 +10387,3 @@ dependencies = [
+ [[patch.unused]]
+ name = "gpui_bench_metrics"
+ version = "0.3.0"
+-source = "git+https://github.com/gelenmedya/rf-gpui?rev=53f1ec86814bedabd8a926401a0db8a3b95e85cd#53f1ec86814bedabd8a926401a0db8a3b95e85cd"
+diff --git a/Cargo.toml b/Cargo.toml
+index 8bc5d98..f12c09b 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -25,12 +25,12 @@ rf-player = { path = "crates/rf-player" }
+ rf-nearby = { path = "crates/rf-nearby" }
+ rustdecoder = { path = "crates/rustdecoder" }
+ # FilmCraft (MIT OR Apache-2.0): saf Rust kapsayıcı ve kodek çözücüleri, sabit commit.
+-filmcraft-media = { git = "https://github.com/storytold/filmcraft", rev = "c2f65871e998cca4700a74dbcf9348cab51fb06b" }
+-filmcraft-codecs = { git = "https://github.com/storytold/filmcraft", rev = "c2f65871e998cca4700a74dbcf9348cab51fb06b" }
+-filmcraft-frame = { git = "https://github.com/storytold/filmcraft", rev = "c2f65871e998cca4700a74dbcf9348cab51fb06b" }
+-filmcraft-color = { git = "https://github.com/storytold/filmcraft", rev = "c2f65871e998cca4700a74dbcf9348cab51fb06b" }
+-filmcraft-opus = { git = "https://github.com/storytold/filmcraft", rev = "c2f65871e998cca4700a74dbcf9348cab51fb06b" }
+-filmcraft-time = { git = "https://github.com/storytold/filmcraft", rev = "c2f65871e998cca4700a74dbcf9348cab51fb06b" }
++filmcraft-media = { path = "../../filmcraft/crates/media" }
++filmcraft-codecs = { path = "../../filmcraft/crates/codecs" }
++filmcraft-frame = { path = "../../filmcraft/crates/frame" }
++filmcraft-color = { path = "../../filmcraft/crates/color" }
++filmcraft-opus = { path = "../../filmcraft/crates/opus" }
++filmcraft-time = { path = "../../filmcraft/crates/time" }
+ # Every GPUI crate comes from rf-gpui, patched in below.
+ gpui = { version = "=0.3.0", default-features = false }
+ gpui_platform = { version = "=0.3.0", default-features = false, features = ["image", "wayland", "x11"] }
+@@ -228,27 +228,27 @@ incremental = true
+
+ [patch.crates-io]
+ # rf-gpui: our fork of the official GPUI (github.com/gelenmedya/rf-gpui, branch `rf`; what it carries is in its FORK.md).
+-gpui_bench_metrics = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814bedabd8a926401a0db8a3b95e85cd" }
+-gpui_derive_refineable = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814bedabd8a926401a0db8a3b95e85cd" }
+-gpui = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814bedabd8a926401a0db8a3b95e85cd" }
+-gpui-macros = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814bedabd8a926401a0db8a3b95e85cd" }
+-gpui_platform = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814bedabd8a926401a0db8a3b95e85cd" }
+-gpui_platform_apple = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814bedabd8a926401a0db8a3b95e85cd" }
+-gpui_platform_ios = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814bedabd8a926401a0db8a3b95e85cd" }
+-gpui_platform_linux = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814bedabd8a926401a0db8a3b95e85cd" }
+-gpui_platform_macos = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814bedabd8a926401a0db8a3b95e85cd" }
+-gpui_platform_web = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814bedabd8a926401a0db8a3b95e85cd" }
+-gpui_platform_windows = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814bedabd8a926401a0db8a3b95e85cd" }
+-gpui_renderer_d3d11 = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814bedabd8a926401a0db8a3b95e85cd" }
+-gpui_renderer_metal = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814bedabd8a926401a0db8a3b95e85cd" }
+-gpui_renderer_wgpu = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814bedabd8a926401a0db8a3b95e85cd" }
+-gpui_scheduler = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814bedabd8a926401a0db8a3b95e85cd" }
+-gpui_shared_string = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814bedabd8a926401a0db8a3b95e85cd" }
+-gpui_util = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814bedabd8a926401a0db8a3b95e85cd" }
+-gpui_http_client = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814bedabd8a926401a0db8a3b95e85cd" }
+-gpui_refineable = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814bedabd8a926401a0db8a3b95e85cd" }
+-gpui_sum_tree = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814bedabd8a926401a0db8a3b95e85cd" }
++gpui_bench_metrics = { path = "../gpui/crates/bench_metrics" }
++gpui_derive_refineable = { path = "../gpui/crates/refineable/derive_refineable" }
++gpui = { path = "../gpui/crates/gpui" }
++gpui-macros = { path = "../gpui/crates/gpui_macros" }
++gpui_platform = { path = "../gpui/crates/gpui_platform" }
++gpui_platform_apple = { path = "../gpui/crates/gpui_platform_apple" }
++gpui_platform_ios = { path = "../gpui/crates/gpui_platform_ios" }
++gpui_platform_linux = { path = "../gpui/crates/gpui_platform_linux" }
++gpui_platform_macos = { path = "../gpui/crates/gpui_platform_macos" }
++gpui_platform_web = { path = "../gpui/crates/gpui_platform_web" }
++gpui_platform_windows = { path = "../gpui/crates/gpui_platform_windows" }
++gpui_renderer_d3d11 = { path = "../gpui/crates/gpui_renderer_d3d11" }
++gpui_renderer_metal = { path = "../gpui/crates/gpui_renderer_metal" }
++gpui_renderer_wgpu = { path = "../gpui/crates/gpui_renderer_wgpu" }
++gpui_scheduler = { path = "../gpui/crates/gpui_scheduler" }
++gpui_shared_string = { path = "../gpui/crates/gpui_shared_string" }
++gpui_util = { path = "../gpui/crates/gpui_util" }
++gpui_http_client = { path = "../gpui/crates/http_client" }
++gpui_refineable = { path = "../gpui/crates/refineable" }
++gpui_sum_tree = { path = "../gpui/crates/sum_tree" }
+ # accesskit_windows 0.35.3 that does not panic when a window is gone (issue 4827): rf-gpui's compat folder, see its FORK.md
+-accesskit_windows = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814bedabd8a926401a0db8a3b95e85cd" }
++accesskit_windows = { path = "../gpui/compat/accesskit_windows" }
+ # Velopack with one change: its downloads trust the Windows certificate store (issue 121), see vendor/velopack/VENDORED.md
+ velopack = { path = "vendor/velopack" }

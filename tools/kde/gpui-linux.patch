@@ -1,0 +1,3516 @@
+diff --git a/crates/gpui/src/app/drag.rs b/crates/gpui/src/app/drag.rs
+index bfb288e..f693764 100644
+--- a/crates/gpui/src/app/drag.rs
++++ b/crates/gpui/src/app/drag.rs
+@@ -1,6 +1,7 @@
+ use crate::{
+-    AnyElement, AnyView, App, AppContext, AvailableSpace, Context, CursorStyle, Empty,
+-    ExternalDragPayload, ExternalPaths, IntoElement, Pixels, Point, Render, Window, WindowId,
++    AnyElement, AnyView, App, AppContext, AvailableSpace, Bounds, Context, CursorStyle, Empty,
++    Entity, ExternalDragPayload, ExternalPaths, IntoElement, Pixels, Point, Render, Window,
++    WindowId, point, px, size,
+ };
+ use std::{any::Any, mem, sync::Arc};
+
+@@ -42,7 +43,11 @@ struct PlatformDrag {
+ }
+
+ enum PlatformDragState {
+-    Suspended(AnyDrag),
++    Suspended {
++        drag: AnyDrag,
++        /// The platform has the picture of this drag, made since the pointer left the window.
++        has_icon: bool,
++    },
+     /// A drop can consume the active drag before the platform ends the session.
+     RestoredInSourceWindow,
+ }
+@@ -60,11 +65,61 @@ impl App {
+         self.drag.active.is_some()
+     }
+
++    /// Whether a drag of this app was handed to the platform and is now outside the window it
++    /// began in. A drag's view asks this to leave out what a drop in that window would do: the
++    /// other application decides what a drop there does.
++    pub fn is_drag_outside_its_window(&self) -> bool {
++        self.drag
++            .platform
++            .as_ref()
++            .is_some_and(|drag| matches!(&drag.state, PlatformDragState::Suspended { .. }))
++    }
++
++    /// Starts a drag of `value` from code, as an element's `on_drag` does once the pointer has moved
++    /// far enough with the left button down. For a view that tells a drag apart by itself (its own
++    /// threshold, a rubber-band selection beside it) and so cannot hand the gesture to `on_drag`.
++    ///
++    /// `view` renders the dragged value, `cursor_offset` from the pointer; `external_payload` is
++    /// offered to the platform when it takes the drag (see [`crate::ExternalDragStart`]), as
++    /// `external_drag_payload` is. The drag then goes like one an element started: `on_drag_move` and `on_drop` listeners for `T`
++    /// see it, and the next mouse up drops it. Returns false, starting nothing, while another drag
++    /// is active.
++    pub fn start_drag<T: 'static, W: Render>(
++        &mut self,
++        window: &mut Window,
++        value: T,
++        view: Entity<W>,
++        cursor_offset: Point<Pixels>,
++        external_payload: Option<ExternalDragPayloadSource>,
++    ) -> bool {
++        if self.has_active_drag() {
++            return false;
++        }
++        self.start_local_drag(AnyDrag {
++            view: view.into(),
++            value: Arc::new(value),
++            cursor_offset,
++            cursor_style: None,
++            external_payload_source: external_payload,
++        });
++        window.refresh();
++        true
++    }
++
+     /// Gets the cursor style of the currently active drag operation.
+     pub fn active_drag_cursor_style(&self) -> Option<CursorStyle> {
+         self.drag.active.as_ref().and_then(|drag| drag.cursor_style)
+     }
+
++    pub(crate) fn has_local_file_drag(&self) -> bool {
++        self.drag.active.as_ref().is_some_and(|drag| drag.external_payload_source.is_some())
++    }
++
++    /// Whether the local drag was started with a value of this type.
++    pub fn is_dragging_value<T: 'static>(&self) -> bool {
++        self.active_drag_value().is_some_and(|v| v.is::<T>())
++    }
++
+     /// Stops active drag and clears any related effects.
+     pub fn stop_active_drag(&mut self, window: &mut Window) -> bool {
+         if !self.has_active_drag() {
+@@ -112,6 +167,45 @@ impl App {
+         })
+     }
+
++    /// Lays out the view of a drag that `window` handed to the platform and that is now outside
++    /// it, for the platform's picture of it. Once each time the drag leaves the window: the view
++    /// may say what a drop would do there, so the picture of an earlier leave can be out of date.
++    ///
++    /// The element's origin is `margin` from the window's. Returns it with the icon's bounds
++    /// relative to the pointer.
++    pub(crate) fn prepaint_drag_icon(
++        &mut self,
++        margin: Pixels,
++        window: &mut Window,
++    ) -> Option<(AnyElement, Bounds<Pixels>)> {
++        let source_window = window.window_handle().window_id();
++        let platform_drag = self
++            .drag
++            .platform
++            .as_mut()
++            .filter(|drag| drag.source_window == source_window)?;
++        let PlatformDragState::Suspended { drag, has_icon } = &mut platform_drag.state else {
++            return None;
++        };
++        if *has_icon || !window.platform_window.needs_external_drag_icon() {
++            return None;
++        }
++        *has_icon = true;
++        let mut element = drag.view.clone().into_any_element();
++        let margin = point(margin, margin);
++        let origin = -(drag.cursor_offset + margin);
++        let view_size = element.layout_as_root(AvailableSpace::min_size(), window, self);
++        if view_size.width <= px(0.) || view_size.height <= px(0.) {
++            return None;
++        }
++        window.with_absolute_element_offset(margin, |window| element.prepaint(window, self));
++        let size = size(
++            view_size.width + margin.x * 2.,
++            view_size.height + margin.y * 2.,
++        );
++        Some((element, Bounds::new(origin, size)))
++    }
++
+     /// Evaluates drag-over styles with the drag hidden from callbacks, then restores it.
+     pub(crate) fn style_drag_over(
+         &mut self,
+@@ -175,7 +269,10 @@ impl App {
+         };
+         self.drag.platform = Some(PlatformDrag {
+             source_window: window.window_handle().window_id(),
+-            state: PlatformDragState::Suspended(drag),
++            state: PlatformDragState::Suspended {
++                drag,
++                has_icon: false,
++            },
+         });
+         window.refresh();
+     }
+@@ -209,11 +306,45 @@ impl App {
+             &mut platform_drag.state,
+             PlatformDragState::RestoredInSourceWindow,
+         ) {
+-            PlatformDragState::Suspended(drag) => Some(drag),
++            PlatformDragState::Suspended { drag, .. } => Some(drag),
+             PlatformDragState::RestoredInSourceWindow => None,
+         }
+     }
+
++    /// Takes back a drag handed to the platform from `window_id` that the platform never
++    /// reported over any window, so that a release in that window drops it.
++    pub(crate) fn reclaim_platform_drag(&mut self, window_id: WindowId) {
++        if self.has_active_drag() {
++            return;
++        }
++        let Some(platform_drag) = self
++            .drag
++            .platform
++            .take_if(|drag| drag.source_window == window_id)
++        else {
++            return;
++        };
++        match platform_drag.state {
++            PlatformDragState::Suspended { drag, .. } => self.drag.active = Some(drag),
++            state @ PlatformDragState::RestoredInSourceWindow => {
++                self.drag.platform = Some(PlatformDrag {
++                    source_window: platform_drag.source_window,
++                    state,
++                });
++            }
++        }
++    }
++
++    /// Forgets a drag handed to the platform from `window_id`, once a new press shows that the one
++    /// that began it is over. The platform may report its end much later (a slow drop target), and
++    /// the release of the new press must not drop it here.
++    pub(crate) fn forget_platform_drag_on_press(&mut self, window_id: WindowId) {
++        self.drag.platform.take_if(|drag| {
++            drag.source_window == window_id
++                && matches!(&drag.state, PlatformDragState::Suspended { .. })
++        });
++    }
++
+     pub(crate) fn exit_platform_file_drag(&mut self, window_id: WindowId) {
+         let Some(drag) = self.drag.active.take() else {
+             return;
+@@ -222,7 +353,10 @@ impl App {
+             drag.source_window == window_id
+                 && matches!(&drag.state, PlatformDragState::RestoredInSourceWindow)
+         }) {
+-            platform_drag.state = PlatformDragState::Suspended(drag);
++            platform_drag.state = PlatformDragState::Suspended {
++                drag,
++                has_icon: false,
++            };
+         }
+     }
+
+diff --git a/crates/gpui/src/app.rs b/crates/gpui/src/app.rs
+index 3cff23c..1bc7158 100644
+--- a/crates/gpui/src/app.rs
++++ b/crates/gpui/src/app.rs
+@@ -1994,6 +1994,18 @@ impl App {
+         self.platform.read_from_clipboard()
+     }
+
++    /// Reads a file selection on demand, without requesting unrelated clipboard content.
++    #[cfg(target_os = "linux")]
++    pub fn read_file_clipboard(&self) -> Task<Option<ClipboardItem>> {
++        self.platform.read_file_clipboard()
++    }
++
++    /// Whether files may be offered, and whether this process owns the selection.
++    #[cfg(target_os = "linux")]
++    pub fn file_clipboard_state(&self) -> (bool, bool) {
++        self.platform.file_clipboard_state()
++    }
++
+     /// Reads data from the platform clipboard, resolving once the contents
+     /// are available.
+     ///
+diff --git a/crates/gpui/src/gpui.rs b/crates/gpui/src/gpui.rs
+index 4369432..24907f3 100644
+--- a/crates/gpui/src/gpui.rs
++++ b/crates/gpui/src/gpui.rs
+@@ -266,20 +266,20 @@ pub use platform::{
+     A11yCallbacks, ActivityGuard, AppLifecyclePhase, AsKeystroke, AtlasEntry, AtlasKey,
+     Autocapitalize, Capslock, ClipboardEntry, ClipboardItem, ClipboardReadError, ClipboardString,
+     CursorStyle, CursorStyleIter, Decorations, DisplayChanges, DisplayEvent, DisplayId,
+-    DrawOutcome, DummyKeyboardMapper, FontData, FrameRequestSource, GenericFontFamily,
+-    GraphicalEnvironment, HeadlessAtlas, InputHandler, InvalidKeystrokeError,
+-    KEYSTROKE_PARSE_EXPECTED_MESSAGE, KeybindingKeystroke, Keystroke, KeystrokeDisplay,
+-    MAX_BUTTONS_PER_SIDE, Menu, MenuCommandState, MenuItem, Modifiers, NoopTextSystem,
+-    OperatingSystem, OsAction, OsMenu, PathPromptOptions, Platform, PlatformAtlas, PlatformDisplay,
+-    PlatformFrameSignal, PlatformInfo, PlatformInputHandler, PlatformKeyboardLayout,
+-    PlatformKeyboardMapper, PlatformTarget, PlatformTextSystem, PlatformWindow, PowerMode,
+-    PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, RunnableMeta, SystemMenuType,
+-    SystemNotification, SystemNotificationAction, SystemNotificationResponse, TextInputAction,
+-    TextInputConfiguration, TextInputStateChange, TextRenderingMode, ThermalState, Tiling,
+-    TitlebarOptions, UTF16Selection, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+-    WindowButton, WindowButtonLayout, WindowControls, WindowDecorations, WindowInsets, WindowKind,
+-    WindowOptions, WindowParams, WindowVisibility, WindowingRequest, get_gamma_correction_ratios,
+-    popup, refresh_interval_from_hz,
++    DrawOutcome, DummyKeyboardMapper, ExternalDragIcon, ExternalDragStart, FontData,
++    FrameRequestSource, GenericFontFamily, GraphicalEnvironment, HeadlessAtlas, InputHandler,
++    InvalidKeystrokeError, KEYSTROKE_PARSE_EXPECTED_MESSAGE, KeybindingKeystroke, Keystroke,
++    KeystrokeDisplay, MAX_BUTTONS_PER_SIDE, Menu, MenuCommandState, MenuItem, Modifiers,
++    NoopTextSystem, OperatingSystem, OsAction, OsMenu, PathPromptOptions, Platform, PlatformAtlas,
++    PlatformDisplay, PlatformFrameSignal, PlatformInfo, PlatformInputHandler,
++    PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTarget, PlatformTextSystem,
++    PlatformWindow, PowerMode, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge,
++    RunnableMeta, SystemMenuType, SystemNotification, SystemNotificationAction,
++    SystemNotificationResponse, TextInputAction, TextInputConfiguration, TextInputStateChange,
++    TextRenderingMode, ThermalState, Tiling, TitlebarOptions, UTF16Selection, WindowAppearance,
++    WindowBackgroundAppearance, WindowBounds, WindowButton, WindowButtonLayout, WindowControls,
++    WindowDecorations, WindowInsets, WindowKind, WindowOptions, WindowParams, WindowVisibility,
++    WindowingRequest, get_gamma_correction_ratios, popup, refresh_interval_from_hz,
+ };
+ #[doc(hidden)]
+ pub use platform::{
+@@ -313,7 +313,7 @@ pub use profiler::{
+ pub use refineable::{Cascade, CascadeSlot, IsEmpty, Refineable};
+ pub use rtl::{layout_rtl, mirrored_text_align, set_layout_rtl};
+ pub use scene::{
+-    BorderStyle, ContentMask, DrawOrder, HitboxId, MonochromeSprite, NativeViewId, PaddedBool32,
++    BorderStyle, ClientFrame, ContentMask, DrawOrder, HitboxId, MonochromeSprite, NativeViewId, PaddedBool32,
+     PaintNativeView, PaintSurface, PaintedPath, PathPaint, PolychromeSprite, Primitive,
+     PrimitiveBatch, Quad, Scene, Shadow, SpriteAnimationId, SubpixelSprite, Underline, quad_depth,
+     quad_depth_scale,
+diff --git a/crates/gpui/src/platform/test/window.rs b/crates/gpui/src/platform/test/window.rs
+index 3f4dc0a..092efcc 100644
+--- a/crates/gpui/src/platform/test/window.rs
++++ b/crates/gpui/src/platform/test/window.rs
+@@ -68,6 +68,10 @@ pub(super) struct TestWindowState {
+     decorations: Decorations,
+     external_drag_files: Vec<(PathBuf, bool)>,
+     start_external_drag_result: bool,
++    external_drag_start: crate::ExternalDragStart,
++    needs_external_drag_icon: bool,
++    /// The bounds of each icon given to a drag, and how many quads it is painted with.
++    external_drag_icons: Vec<(Bounds<Pixels>, usize)>,
+ }
+
+ /// A simulated window. Only the original platform window owns the registration;
+@@ -215,6 +219,9 @@ impl TestWindow {
+             decorations: Decorations::default(),
+             external_drag_files: Vec::new(),
+             start_external_drag_result: false,
++            external_drag_start: crate::ExternalDragStart::OnLeavingWindow,
++            needs_external_drag_icon: false,
++            external_drag_icons: Vec::new(),
+         };
+         Self(Rc::new(Mutex::new(state)), Some(registration))
+     }
+@@ -514,6 +521,22 @@ impl TestWindow {
+     pub(crate) fn set_start_external_drag_result(&self, result: bool) {
+         self.0.lock().start_external_drag_result = result;
+     }
++
++    /// When this window hands a drag to the platform, as a backend would answer it.
++    #[cfg(test)]
++    pub(crate) fn set_external_drag_start(&self, start: crate::ExternalDragStart) {
++        self.0.lock().external_drag_start = start;
++    }
++
++    #[cfg(test)]
++    pub(crate) fn set_needs_external_drag_icon(&self, needs_icon: bool) {
++        self.0.lock().needs_external_drag_icon = needs_icon;
++    }
++
++    #[cfg(test)]
++    pub(crate) fn external_drag_icons(&self) -> Vec<(Bounds<Pixels>, usize)> {
++        self.0.lock().external_drag_icons.clone()
++    }
+ }
+
+ impl PlatformWindow for TestWindow {
+@@ -996,8 +1019,8 @@ impl PlatformWindow for TestWindow {
+         unimplemented!()
+     }
+
+-    fn can_start_external_drag(&self) -> bool {
+-        true
++    fn external_drag_start(&self) -> crate::ExternalDragStart {
++        self.0.lock().external_drag_start
+     }
+
+     fn start_external_drag(&self, payload: &crate::ExternalDragPayload) -> bool {
+@@ -1010,6 +1033,17 @@ impl PlatformWindow for TestWindow {
+         state.start_external_drag_result
+     }
+
++    fn needs_external_drag_icon(&self) -> bool {
++        self.0.lock().needs_external_drag_icon
++    }
++
++    fn set_external_drag_icon(&self, icon: &crate::ExternalDragIcon) {
++        self.0
++            .lock()
++            .external_drag_icons
++            .push((icon.bounds, icon.scene.quads.len()));
++    }
++
+     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {}
+
+     fn gpu_specs(&self) -> Option<GpuSpecs> {
+diff --git a/crates/gpui/src/platform.rs b/crates/gpui/src/platform.rs
+index 5cb7676..cee4cbe 100644
+--- a/crates/gpui/src/platform.rs
++++ b/crates/gpui/src/platform.rs
+@@ -644,6 +644,18 @@ pub trait Platform: 'static {
+     fn read_from_clipboard(&self) -> Option<ClipboardItem>;
+     fn write_to_clipboard(&self, item: ClipboardItem);
+
++    /// Reads only an explicit desktop file selection, without fetching images or text.
++    #[cfg(target_os = "linux")]
++    fn read_file_clipboard(&self) -> Task<Option<ClipboardItem>> {
++        Task::ready(None)
++    }
++
++    /// The first flag means files may be offered, the second means we own the selection.
++    #[cfg(target_os = "linux")]
++    fn file_clipboard_state(&self) -> (bool, bool) {
++        (false, false)
++    }
++
+     /// Sets the order for choosing between representations of one clipboard image.
+     fn set_clipboard_image_preferences(&self, _preferences: crate::ClipboardImagePreferences) {}
+
+@@ -904,6 +916,31 @@ impl Bounds<Pixels> {
+     }
+ }
+
++/// The picture of a drag that was handed to the platform: the drag's own view, drawn apart from
++/// the window (see [`PlatformWindow::set_external_drag_icon`]).
++pub struct ExternalDragIcon<'a> {
++    /// What to draw, in device pixels at the window's scale, starting at the icon's top left.
++    pub scene: &'a Scene,
++    /// Where the icon stands relative to the pointer, and its size.
++    pub bounds: Bounds<Pixels>,
++}
++
++/// When a platform takes over a drag that carries an external payload (files), so that the
++/// pointer can carry it into other applications.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum ExternalDragStart {
++    /// The platform cannot carry a drag out of the window: it stays inside.
++    Never,
++    /// When the pointer, its left button held, leaves the window (macOS, Windows): until then
++    /// the drag is GPUI's own.
++    OnLeavingWindow,
++    /// As soon as the drag starts (Wayland). A Wayland drag needs the press's hold on the
++    /// pointer, which a compositor can take away before the pointer leaves the window (a key
++    /// binding that switches the workspace). Over its own window the platform reports the drag
++    /// back, and GPUI restores it there.
++    Immediately,
++}
++
+ /// Which part of the window to resize
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub enum ResizeEdge {
+@@ -1488,12 +1525,23 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
+     }
+     fn start_window_move(&self) {}
+     fn start_window_resize(&self, _edge: ResizeEdge) {}
+-    fn can_start_external_drag(&self) -> bool {
+-        false
++    /// When a drag that carries an external payload is handed to the platform
++    /// ([`Self::start_external_drag`]).
++    fn external_drag_start(&self) -> ExternalDragStart {
++        ExternalDragStart::Never
+     }
+     fn start_external_drag(&self, _payload: &ExternalDragPayload) -> bool {
+         false
+     }
++    /// Whether the drag this window handed over ([`Self::start_external_drag`]) needs a picture
++    /// from it ([`Self::set_external_drag_icon`]) while the pointer is outside the window. False
++    /// where the system draws one by itself.
++    fn needs_external_drag_icon(&self) -> bool {
++        false
++    }
++    /// Gives the drag this window handed over its picture. The platform shows it while the
++    /// pointer is outside the window; inside it, the window draws the drag's view itself.
++    fn set_external_drag_icon(&self, _icon: &ExternalDragIcon) {}
+
+     fn update_ime_position(&self, _bounds: Bounds<Pixels>);
+     fn play_system_bell(&self) {}
+diff --git a/crates/gpui/src/scene.rs b/crates/gpui/src/scene.rs
+index ca5dafa..50e4c51 100644
+--- a/crates/gpui/src/scene.rs
++++ b/crates/gpui/src/scene.rs
+@@ -76,9 +76,21 @@ struct Layer {
+     has_native_view: bool,
+ }
+
++/// Final window clip for a client-decorated surface. Repaint only the
++/// portions of the outer shadow exposed by cutting out its corners.
++pub struct ClientFrame {
++    /// Snapped frame in device pixels, excluding transparent resize margins.
++    pub bounds: Bounds<ScaledPixels>,
++    /// Same radii as the window outline.
++    pub radii: Corners<ScaledPixels>,
++    /// Drop shadow layers in back-to-front order.
++    pub shadows: SmallVec<[Shadow; 2]>,
++}
++
+ #[derive(Default)]
+ #[expect(missing_docs)]
+ pub struct Scene {
++    pub client_frame: Option<ClientFrame>,
+     /// Transient buffer holding primitives only while nested layers are open.
+     layer_primitives: Vec<Primitive>,
+     primitive_bounds: BoundsTree,
+@@ -111,6 +123,7 @@ impl Scene {
+         self.layers.clear();
+         self.paths.clear();
+         self.shadows.clear();
++        self.client_frame = None;
+         self.quads.clear();
+         self.underlines.clear();
+         self.monochrome_sprites.clear();
+diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
+index 9c6d9cb..161017d 100644
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -1177,6 +1177,9 @@ fn can_use_subpixel_rendering(platform_window: &dyn PlatformWindow) -> bool {
+
+ const MAX_GLYPH_CACHE_ENTRIES: usize = 16_384;
+
++/// Room around a drag's view in the platform's picture of it, for its shadow.
++const DRAG_ICON_MARGIN: Pixels = px(24.);
++
+ #[derive(Clone, Copy)]
+ struct CachedGlyph {
+     raster_bounds: Bounds<DevicePixels>,
+@@ -4302,6 +4305,7 @@ impl Window {
+         let mut prompt_element = None;
+         let mut active_drag_element = None;
+         let mut tooltip_element = None;
++        let mut drag_icon = None;
+         if let Some(prompt) = self.prompt.take() {
+             let mut element = prompt.view.any_view().into_any_element();
+             let prompt_layout_id = element.request_layout(self, cx);
+@@ -4314,6 +4318,8 @@ impl Window {
+             self.prompt = Some(prompt);
+         } else if let Some(element) = cx.prepaint_drag_preview(self) {
+             active_drag_element = Some(element);
++        } else if let Some(icon) = cx.prepaint_drag_icon(DRAG_ICON_MARGIN, self) {
++            drag_icon = Some(icon);
+         } else {
+             tooltip_element = self.prepaint_tooltip(cx);
+         }
+@@ -4341,10 +4347,13 @@ impl Window {
+         } else if let Some(mut tooltip_element) = tooltip_element {
+             tooltip_element.paint(self, cx);
+         }
+-        self.paint_deferred_draws(
+-            overlay_deferred_start..self.rendered_frame.active_deferred_draws.len(),
+-            cx,
+-        );
++        let overlay_deferred_draws =
++            overlay_deferred_start..self.rendered_frame.active_deferred_draws.len();
++        if let Some((element, bounds)) = drag_icon {
++            self.paint_drag_icon(element, bounds, overlay_deferred_draws, cx);
++        } else {
++            self.paint_deferred_draws(overlay_deferred_draws, cx);
++        }
+
+         #[cfg(any(feature = "inspector", debug_assertions))]
+         self.paint_inspector_hitbox(cx);
+@@ -4449,6 +4458,31 @@ impl Window {
+         None
+     }
+
++    /// Paints a drag's view into a scene of its own and gives it to the platform.
++    fn paint_drag_icon(
++        &mut self,
++        mut element: AnyElement,
++        bounds: Bounds<Pixels>,
++        deferred_draws: Range<usize>,
++        cx: &mut App,
++    ) {
++        let window_scene = mem::take(&mut self.rendered_frame.scene);
++        // Subpixel text needs an opaque background, and the icon has none.
++        let subpixel_rendering = mem::replace(&mut self.can_use_subpixel_rendering, false);
++        element.paint(self, cx);
++        self.paint_deferred_draws(deferred_draws, cx);
++        self.can_use_subpixel_rendering = subpixel_rendering;
++        let mut scene = mem::replace(&mut self.rendered_frame.scene, window_scene);
++        scene.finish();
++        self.platform_window
++            .set_external_drag_icon(&crate::ExternalDragIcon {
++                scene: &scene,
++                bounds,
++            });
++        // The view's hitboxes are in this frame, at the window's corner; the next one has none.
++        self.on_next_frame(|window, _| window.refresh());
++    }
++
+     fn prepaint_deferred_draws(&mut self, start_ix: usize, cx: &mut App) {
+         assert_eq!(self.element_id_stack.len(), 0);
+
+@@ -5214,35 +5248,60 @@ impl Window {
+     ) {
+         self.invalidator.debug_assert_paint();
+
+-        let scale_factor = self.scale_factor();
+-        let content_mask = self.snapped_content_mask();
+-        let opacity = self.element_opacity();
+         for shadow in shadows {
+-            if shadow.inset {
+-                continue;
+-            }
+-            let shape_bounds =
+-                self.cover_bounds((bounds + shadow.offset).dilate(shadow.spread_radius));
+-            if shape_bounds.is_empty() {
+-                continue;
++            if let Some(layer) = self.drop_shadow(bounds, corner_radii, shadow) {
++                self.rendered_frame.insert_primitive(layer);
+             }
+-            let blur_radius = shadow.blur_radius.scale(scale_factor);
+-            self.rendered_frame.insert_primitive(Shadow {
+-                order: 0,
+-                blur_radius,
+-                // Leave room for the tail of the blur.
+-                bounds: shape_bounds.dilate(blur_radius * 3.),
+-                content_mask,
+-                corner_radii: Corners::default(),
+-                color: shadow.color.opacity(opacity),
+-                shape_bounds,
+-                shape_corner_radii: corner_radii.scale(scale_factor),
+-                inset: false.into(),
+-                pad: 0,
+-            });
+         }
+     }
+
++    /// Clip the composed Linux window to its frame, including overlays and
++    /// controls. The caller paints the outer shadow strips separately.
++    pub fn paint_client_corners(
++        &mut self,
++        bounds: Bounds<Pixels>,
++        corner_radii: Corners<Pixels>,
++        shadows: &[BoxShadow],
++    ) {
++        self.invalidator.debug_assert_paint();
++        let snapped = self.snap_bounds(bounds);
++        let radii = self.snap_corner_radii(corner_radii, bounds.size, snapped.size);
++        self.rendered_frame.scene.client_frame = Some(crate::ClientFrame {
++            bounds: snapped,
++            radii,
++            shadows: shadows.iter().filter_map(|shadow| self.drop_shadow(bounds, corner_radii, shadow)).collect(),
++        });
++    }
++
++    fn drop_shadow(
++        &self,
++        bounds: Bounds<Pixels>,
++        corner_radii: Corners<Pixels>,
++        shadow: &BoxShadow,
++    ) -> Option<Shadow> {
++        if shadow.inset {
++            return None;
++        }
++        let scale_factor = self.scale_factor();
++        let shape_bounds = self.cover_bounds((bounds + shadow.offset).dilate(shadow.spread_radius));
++        if shape_bounds.is_empty() {
++            return None;
++        }
++        let blur_radius = shadow.blur_radius.scale(scale_factor);
++        Some(Shadow {
++            order: 0,
++            blur_radius,
++            bounds: shape_bounds.dilate(blur_radius * 3.),
++            content_mask: self.snapped_content_mask(),
++            corner_radii: Corners::default(),
++            color: shadow.color.opacity(self.element_opacity()),
++            shape_bounds,
++            shape_corner_radii: corner_radii.scale(scale_factor),
++            inset: false.into(),
++            pad: 0,
++        })
++    }
++
+     /// Paint the inset shadows from `shadows` into the scene at the current z-index. Should
+     /// be called after the element's background so the shadow layers on top of the fill.
+     /// Drop shadows are skipped; paint those with [`Self::paint_drop_shadows`] before the background.
+@@ -6573,11 +6632,22 @@ impl Window {
+             PlatformInput::MouseDown(mouse_down) => {
+                 self.mouse_position = mouse_down.position;
+                 self.modifiers = mouse_down.modifiers;
++                if mouse_down.button == MouseButton::Left {
++                    cx.forget_platform_drag_on_press(self.handle.window_id());
++                }
+                 PlatformInput::MouseDown(mouse_down)
+             }
+             PlatformInput::MouseUp(mouse_up) => {
+                 self.mouse_position = mouse_up.position;
+                 self.modifiers = mouse_up.modifiers;
++                // A Wayland compositor that sees the release before `start_drag` refuses the drag
++                // and gives the release to this window, which then drops the drag itself.
++                if mouse_up.button == MouseButton::Left
++                    && self.platform_window.external_drag_start()
++                        == crate::ExternalDragStart::Immediately
++                {
++                    cx.reclaim_platform_drag(self.handle.window_id());
++                }
+                 PlatformInput::MouseUp(mouse_up)
+             }
+             PlatformInput::MouseExited(mouse_exited) => {
+@@ -6686,7 +6756,16 @@ impl Window {
+             | PlatformInput::ModifiersChanged(_) => false,
+         };
+
+-        if let Some(any_mouse_event) = event.mouse_event() {
++        // On X11 a local file drag still has its unconsumed native payload until
++        // it crosses the window. Esc must cancel it before key bindings run, even
++        // when a modifier is held or the keyboard focus has left the file list.
++        let cancel_file_drag = cfg!(target_os = "linux")
++            && matches!(&event, PlatformInput::KeyDown(k) if k.keystroke.key == "escape")
++            && cx.has_local_file_drag();
++        if cancel_file_drag {
++            cx.stop_active_drag(self);
++            cx.stop_propagation();
++        } else if let Some(any_mouse_event) = event.mouse_event() {
+             self.dispatch_mouse_event(any_mouse_event, cx);
+         } else if let Some(any_key_event) = event.keyboard_event() {
+             self.dispatch_key_event(any_key_event, cx);
+@@ -6731,11 +6810,12 @@ impl Window {
+         if mouse_move.pressed_button != Some(MouseButton::Left) {
+             return;
+         }
+-        if Bounds::new(Point::default(), self.viewport_size).contains(&mouse_move.position) {
+-            return;
+-        }
+-        if !self.platform_window.can_start_external_drag() {
+-            return;
++        let inside =
++            Bounds::new(Point::default(), self.viewport_size).contains(&mouse_move.position);
++        match self.platform_window.external_drag_start() {
++            crate::ExternalDragStart::Never => return,
++            crate::ExternalDragStart::OnLeavingWindow if inside => return,
++            crate::ExternalDragStart::OnLeavingWindow | crate::ExternalDragStart::Immediately => {}
+         }
+         cx.promote_active_drag(self, |window, payload| {
+             window.platform_window.start_external_drag(payload)
+@@ -10761,6 +10841,404 @@ mod tests {
+         }
+     }
+
++    struct DropTargetView {
++        observed_drops: Rc<RefCell<Vec<PathBuf>>>,
++    }
++
++    impl Render for DropTargetView {
++        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++            div().id("drop-target").size_full().on_drop({
++                let observed_drops = self.observed_drops.clone();
++                move |path: &PathBuf, _, _| observed_drops.borrow_mut().push(path.clone())
++            })
++        }
++    }
++
++    /// A window whose drag is started from code (`App::start_drag`) at the pointer, the left button down.
++    fn start_drag_from_code(
++        cx: &mut TestAppContext,
++        path: PathBuf,
++    ) -> (AnyWindowHandle, Rc<RefCell<Vec<PathBuf>>>) {
++        let observed_drops = Rc::new(RefCell::new(Vec::new()));
++        let window: AnyWindowHandle = cx
++            .add_window({
++                let observed_drops = observed_drops.clone();
++                move |_, _| DropTargetView { observed_drops }
++            })
++            .into();
++        cx.platform()
++            .expect_window(window)
++            .set_start_external_drag_result(true);
++        let update_result = cx.update_window(window, |_, window, cx| {
++            window.draw(cx).clear(cx);
++            window.dispatch_event(
++                MouseDownEvent {
++                    position: point(px(10.), px(10.)),
++                    button: MouseButton::Left,
++                    modifiers: Default::default(),
++                    click_count: 1,
++                    first_mouse: false,
++                }
++                .to_platform_input(),
++                cx,
++            );
++            let payload_path = path.clone();
++            let payload: crate::ExternalDragPayloadSource = Box::new(move |_, _| {
++                Some(ExternalDragPayload::Files(FileDragPaths::new([(
++                    payload_path,
++                    false,
++                )])))
++            });
++            let view = cx.new(|_| Empty);
++            assert!(cx.start_drag(window, path.clone(), view, Point::default(), Some(payload)));
++            assert!(cx.has_active_drag());
++            let second = cx.new(|_| Empty);
++            assert!(
++                !cx.start_drag(window, path, second, Point::default(), None),
++                "a second drag waits for the first"
++            );
++        });
++        assert!(
++            update_result.is_ok(),
++            "failed to start drag: {update_result:?}"
++        );
++        (window, observed_drops)
++    }
++
++    #[gpui::test]
++    fn a_drag_started_from_code_is_dropped_on_the_element_under_the_pointer(
++        cx: &mut TestAppContext,
++    ) {
++        let path = std::env::temp_dir().join("drag-from-code");
++        let (window, observed_drops) = start_drag_from_code(cx, path.clone());
++        let update_result = cx.update_window(window, |_, window, cx| {
++            window.dispatch_event(
++                MouseMoveEvent {
++                    position: point(px(30.), px(30.)),
++                    pressed_button: Some(MouseButton::Left),
++                    modifiers: Default::default(),
++                }
++                .to_platform_input(),
++                cx,
++            );
++            window.draw(cx).clear(cx);
++            window.dispatch_event(
++                MouseUpEvent {
++                    position: point(px(30.), px(30.)),
++                    button: MouseButton::Left,
++                    modifiers: Default::default(),
++                    click_count: 1,
++                }
++                .to_platform_input(),
++                cx,
++            );
++            assert!(!cx.has_active_drag());
++        });
++        assert!(update_result.is_ok(), "failed to drop: {update_result:?}");
++        assert_eq!(*observed_drops.borrow(), [path]);
++        assert!(
++            cx.platform()
++                .expect_window(window)
++                .external_drag_files()
++                .is_empty()
++        );
++    }
++
++    #[gpui::test]
++    fn a_drag_started_from_code_is_handed_to_the_platform_when_it_leaves_the_window(
++        cx: &mut TestAppContext,
++    ) {
++        let path = std::env::temp_dir().join("drag-from-code-out");
++        let (window, observed_drops) = start_drag_from_code(cx, path.clone());
++        let update_result = cx.update_window(window, |_, window, cx| {
++            window.dispatch_event(
++                MouseMoveEvent {
++                    position: point(px(-1.), px(20.)),
++                    pressed_button: Some(MouseButton::Left),
++                    modifiers: Default::default(),
++                }
++                .to_platform_input(),
++                cx,
++            );
++            assert!(!cx.has_active_drag());
++        });
++        assert!(
++            update_result.is_ok(),
++            "failed to promote drag: {update_result:?}"
++        );
++        assert_eq!(
++            cx.platform().expect_window(window).external_drag_files(),
++            [(path, false)]
++        );
++        assert!(observed_drops.borrow().is_empty());
++    }
++
++    #[gpui::test]
++    fn a_platform_that_takes_drags_at_once_gets_one_before_it_leaves_the_window(
++        cx: &mut TestAppContext,
++    ) {
++        let path = std::env::temp_dir().join("drag-at-once");
++        let (window, observed_drops) = start_drag_from_code(cx, path.clone());
++        cx.platform()
++            .expect_window(window)
++            .set_external_drag_start(crate::ExternalDragStart::Immediately);
++        let update_result = cx.update_window(window, |_, window, cx| {
++            // The pointer has not left the window, and the platform has the drag already.
++            window.dispatch_event(
++                MouseMoveEvent {
++                    position: point(px(30.), px(30.)),
++                    pressed_button: Some(MouseButton::Left),
++                    modifiers: Default::default(),
++                }
++                .to_platform_input(),
++                cx,
++            );
++            assert!(!cx.has_active_drag());
++        });
++        assert!(
++            update_result.is_ok(),
++            "failed to promote drag: {update_result:?}"
++        );
++        assert_eq!(
++            cx.platform().expect_window(window).external_drag_files(),
++            [(path.clone(), false)]
++        );
++
++        // The platform reports its drag over the window it came from, which drops it there as the
++        // drag it was, not as the files it carries.
++        let update_result = cx.update_window(window, |_, window, cx| {
++            window.dispatch_event(
++                PlatformInput::FileDrop(FileDropEvent::Entered {
++                    position: point(px(30.), px(30.)),
++                    paths: ExternalPaths(smallvec::smallvec![path.clone()]),
++                }),
++                cx,
++            );
++            assert!(cx.has_active_drag());
++            window.dispatch_event(
++                PlatformInput::FileDrop(FileDropEvent::Pending {
++                    position: point(px(40.), px(40.)),
++                }),
++                cx,
++            );
++            window.draw(cx).clear(cx);
++            window.dispatch_event(
++                PlatformInput::FileDrop(FileDropEvent::Submit {
++                    position: point(px(40.), px(40.)),
++                }),
++                cx,
++            );
++            assert!(!cx.has_active_drag());
++            window.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Ended), cx);
++            assert!(!cx.has_active_drag());
++        });
++        assert!(update_result.is_ok(), "failed to drop: {update_result:?}");
++        assert_eq!(*observed_drops.borrow(), [path]);
++    }
++
++    struct DragIconView;
++
++    impl Render for DragIconView {
++        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++            div().w(px(80.)).h(px(20.)).bg(crate::black())
++        }
++    }
++
++    /// Starts a drag that shows a [`DragIconView`], hands it to the platform and draws a frame.
++    fn hand_over_drag_with_view(cx: &mut TestAppContext, needs_icon: bool) -> AnyWindowHandle {
++        let path = std::env::temp_dir().join("drag-with-icon");
++        let window: AnyWindowHandle = cx
++            .add_window(|_, _| DropTargetView {
++                observed_drops: Rc::default(),
++            })
++            .into();
++        let platform_window = cx.platform().expect_window(window);
++        platform_window.set_start_external_drag_result(true);
++        platform_window.set_external_drag_start(crate::ExternalDragStart::Immediately);
++        platform_window.set_needs_external_drag_icon(needs_icon);
++        cx.update_window(window, |_, window, cx| {
++            window.draw(cx).clear(cx);
++            window.dispatch_event(
++                MouseDownEvent {
++                    position: point(px(10.), px(10.)),
++                    button: MouseButton::Left,
++                    modifiers: Default::default(),
++                    click_count: 1,
++                    first_mouse: false,
++                }
++                .to_platform_input(),
++                cx,
++            );
++            let payload_path = path.clone();
++            let payload: crate::ExternalDragPayloadSource = Box::new(move |_, _| {
++                Some(ExternalDragPayload::Files(FileDragPaths::new([(
++                    payload_path,
++                    false,
++                )])))
++            });
++            let view = cx.new(|_| DragIconView);
++            assert!(cx.start_drag(window, path, view, point(px(5.), px(-3.)), Some(payload)));
++            window.dispatch_event(
++                MouseMoveEvent {
++                    position: point(px(30.), px(30.)),
++                    pressed_button: Some(MouseButton::Left),
++                    modifiers: Default::default(),
++                }
++                .to_platform_input(),
++                cx,
++            );
++            assert!(!cx.has_active_drag());
++            window.draw(cx).clear(cx);
++        })
++        .expect("the window is open");
++        window
++    }
++
++    #[gpui::test]
++    fn a_drag_outside_its_window_is_drawn_for_the_platform_once_each_time_it_leaves(
++        cx: &mut TestAppContext,
++    ) {
++        let window = hand_over_drag_with_view(cx, true);
++        let platform_window = cx.platform().expect_window(window);
++        let icon = (
++            Bounds::new(point(px(-29.), px(-21.)), size(px(128.), px(68.))),
++            1,
++        );
++        assert_eq!(platform_window.external_drag_icons(), [icon]);
++        cx.update_window(window, |_, window, cx| {
++            assert!(
++                window.rendered_frame.scene.quads.is_empty(),
++                "the icon is not painted in the window"
++            );
++            window.draw(cx).clear(cx);
++            assert_eq!(platform_window.external_drag_icons().len(), 1);
++
++            // Back over its window, the drag's view is painted there and nowhere else.
++            window.dispatch_event(
++                PlatformInput::FileDrop(FileDropEvent::Entered {
++                    position: point(px(30.), px(30.)),
++                    paths: ExternalPaths(Default::default()),
++                }),
++                cx,
++            );
++            assert!(!cx.is_drag_outside_its_window());
++            window.draw(cx).clear(cx);
++            assert_eq!(window.rendered_frame.scene.quads.len(), 1);
++            assert_eq!(platform_window.external_drag_icons().len(), 1);
++
++            window.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Exited), cx);
++            assert!(cx.is_drag_outside_its_window());
++            window.draw(cx).clear(cx);
++            assert!(window.rendered_frame.scene.quads.is_empty());
++            assert_eq!(platform_window.external_drag_icons(), [icon, icon]);
++
++            window.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Ended), cx);
++            window.draw(cx).clear(cx);
++            assert_eq!(platform_window.external_drag_icons().len(), 2);
++            assert!(!cx.is_drag_outside_its_window());
++        })
++        .expect("the window is open");
++    }
++
++    #[gpui::test]
++    fn a_platform_that_draws_its_own_drag_picture_is_given_none(cx: &mut TestAppContext) {
++        let window = hand_over_drag_with_view(cx, false);
++        assert!(
++            cx.platform()
++                .expect_window(window)
++                .external_drag_icons()
++                .is_empty()
++        );
++    }
++
++    #[gpui::test]
++    fn a_release_the_platform_never_took_drops_the_drag_it_was_given(cx: &mut TestAppContext) {
++        let path = std::env::temp_dir().join("drag-at-once-released");
++        let (window, observed_drops) = start_drag_from_code(cx, path.clone());
++        cx.platform()
++            .expect_window(window)
++            .set_external_drag_start(crate::ExternalDragStart::Immediately);
++        let update_result = cx.update_window(window, |_, window, cx| {
++            window.dispatch_event(
++                MouseMoveEvent {
++                    position: point(px(30.), px(30.)),
++                    pressed_button: Some(MouseButton::Left),
++                    modifiers: Default::default(),
++                }
++                .to_platform_input(),
++                cx,
++            );
++            assert!(!cx.has_active_drag());
++            // Released before the platform's drag could start, so the platform refuses it.
++            window.draw(cx).clear(cx);
++            window.dispatch_event(
++                MouseUpEvent {
++                    position: point(px(30.), px(30.)),
++                    button: MouseButton::Left,
++                    modifiers: Default::default(),
++                    click_count: 1,
++                }
++                .to_platform_input(),
++                cx,
++            );
++            assert!(!cx.has_active_drag());
++            // The platform's drag ends afterwards, cancelled, and finds nothing left to end.
++            window.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Ended), cx);
++            assert!(!cx.has_active_drag());
++        });
++        assert!(update_result.is_ok(), "failed to drop: {update_result:?}");
++        assert_eq!(*observed_drops.borrow(), [path]);
++    }
++
++    #[gpui::test]
++    fn a_click_before_the_platform_ends_a_drag_drops_nothing(cx: &mut TestAppContext) {
++        let path = std::env::temp_dir().join("drag-dropped-on-a-slow-program");
++        let (window, observed_drops) = start_drag_from_code(cx, path);
++        cx.platform()
++            .expect_window(window)
++            .set_external_drag_start(crate::ExternalDragStart::Immediately);
++        let update_result = cx.update_window(window, |_, window, cx| {
++            let position = point(px(30.), px(30.));
++            window.dispatch_event(
++                MouseMoveEvent {
++                    position,
++                    pressed_button: Some(MouseButton::Left),
++                    modifiers: Default::default(),
++                }
++                .to_platform_input(),
++                cx,
++            );
++            assert!(!cx.has_active_drag());
++            window.draw(cx).clear(cx);
++            // Dropped on another program, which has not said yet that it is done with it.
++            window.dispatch_event(
++                MouseDownEvent {
++                    position,
++                    button: MouseButton::Left,
++                    modifiers: Default::default(),
++                    click_count: 1,
++                    first_mouse: false,
++                }
++                .to_platform_input(),
++                cx,
++            );
++            window.dispatch_event(
++                MouseUpEvent {
++                    position,
++                    button: MouseButton::Left,
++                    modifiers: Default::default(),
++                    click_count: 1,
++                }
++                .to_platform_input(),
++                cx,
++            );
++            window.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Ended), cx);
++            assert!(!cx.has_active_drag());
++        });
++        assert!(update_result.is_ok(), "failed to click: {update_result:?}");
++        assert!(observed_drops.borrow().is_empty());
++    }
++
+     #[gpui::test]
+     fn file_drag_hands_the_platform_absolute_paths(cx: &mut TestAppContext) {
+         let current_dir = std::env::current_dir().unwrap();
+diff --git a/crates/gpui_platform_linux/src/linux/clipboard_files.rs b/crates/gpui_platform_linux/src/linux/clipboard_files.rs
+new file mode 100644
+index 0000000..df2e9e1
+--- /dev/null
++++ b/crates/gpui_platform_linux/src/linux/clipboard_files.rs
+@@ -0,0 +1,208 @@
++//! Files on the clipboard, in the formats Linux file managers and toolkits exchange them in.
++//!
++//! A file manager that copies files offers them as `text/uri-list` (RFC 2483, one `file://` URI a line) and as
++//! `x-special/gnome-copied-files` (the word `copy` or `cut`, then one URI a line), which GTK and Qt programs, Nautilus, Dolphin,
++//! Nemo and Thunar read. GPUI's Linux clipboard held text and images only, so files copied in an app were not seen by any other
++//! program, and files copied in another program reached the app as their names in text at best. macOS already carries
++//! `ClipboardEntry::ExternalPaths` both ways (`gpui_platform_macos::pasteboard`).
++
++use std::path::PathBuf;
++
++use gpui::{ClipboardEntry, ClipboardItem, ClipboardString, ExternalPaths};
++use smallvec::SmallVec;
++use url::Url;
++
++/// RFC 2483 file list.
++pub(crate) const URI_LIST_MIME_TYPE: &str = "text/uri-list";
++/// GNOME's list, also read by KDE and others: `copy` or `cut` on the first line.
++pub(crate) const GNOME_COPIED_FILES_MIME_TYPE: &str = "x-special/gnome-copied-files";
++
++pub(crate) const KDE_CUT_MIME_TYPE: &str = "application/x-kde-cutselection";
++pub(crate) const FILE_TYPES: [&str; 3] = [
++    URI_LIST_MIME_TYPE, GNOME_COPIED_FILES_MIME_TYPE, KDE_CUT_MIME_TYPE,
++];
++
++fn cut(item: &ClipboardItem) -> bool {
++    item.entries().iter().any(|e| matches!(e, ClipboardEntry::String(s) if s.metadata.as_deref() == Some("linux-files:cut")))
++}
++
++/// The files an item holds, if it holds any: its first `ExternalPaths` entry.
++pub(crate) fn paths_of(item: &ClipboardItem) -> Option<&ExternalPaths> {
++    item.entries().iter().find_map(|entry| match entry {
++        ClipboardEntry::ExternalPaths(paths) if !paths.paths().is_empty() => Some(paths),
++        _ => None,
++    })
++}
++
++/// The URIs of `paths`, one a line with CRLF ends as RFC 2483 asks. A path that is not absolute has no URI and is left out.
++pub(crate) fn uri_list(paths: &ExternalPaths) -> String {
++    uris(paths).fold(String::new(), |mut list, uri| {
++        list.push_str(&uri);
++        list.push_str("\r\n");
++        list
++    })
++}
++
++/// GNOME's list for files that are copied: `copy`, then one URI a line.
++pub(crate) fn gnome_copied_files(paths: &ExternalPaths) -> String {
++    std::iter::once("copy".to_string())
++        .chain(uris(paths))
++        .collect::<Vec<_>>()
++        .join("\n")
++}
++
++/// The paths as text, one a line, for a program that asks for text.
++pub(crate) fn plain_text(paths: &ExternalPaths) -> String {
++    paths
++        .paths()
++        .iter()
++        .map(|path| path.to_string_lossy())
++        .collect::<Vec<_>>()
++        .join("\n")
++}
++
++/// What to answer a program that asks for `mime_type` while `item` is on the clipboard: the file formats for an item with files,
++/// its text otherwise (and for the text formats).
++pub(crate) fn bytes_for(item: &ClipboardItem, mime_type: &str) -> Option<Vec<u8>> {
++    match paths_of(item) {
++        Some(paths) => Some(
++            match mime_type {
++                URI_LIST_MIME_TYPE => uri_list(paths),
++                GNOME_COPIED_FILES_MIME_TYPE if cut(item) => gnome_copied_files(paths).replacen("copy", "cut", 1),
++                GNOME_COPIED_FILES_MIME_TYPE => gnome_copied_files(paths),
++                KDE_CUT_MIME_TYPE => if cut(item) { "1" } else { "0" }.to_owned(),
++                _ => item
++                    .entries()
++                    .iter()
++                    .find_map(text_of)
++                    .unwrap_or_else(|| plain_text(paths)),
++            }
++            .into_bytes(),
++        ),
++        None => item.text().map(String::into_bytes),
++    }
++}
++
++fn text_of(entry: &ClipboardEntry) -> Option<String> {
++    match entry {
++        ClipboardEntry::String(string) => Some(string.text().clone()),
++        _ => None,
++    }
++}
++
++fn uris(paths: &ExternalPaths) -> impl Iterator<Item = String> + '_ {
++    paths
++        .paths()
++        .iter()
++        .filter_map(|path| Url::from_file_path(path).ok())
++        .map(String::from)
++}
++
++/// The local files of a `text/uri-list` or `x-special/gnome-copied-files` list. Comment lines (`#`), the `copy` or `cut` line,
++/// and URIs that are not `file://` ones (a web address, a `smb://` share) are skipped.
++pub(crate) fn paths_from_list(list: &str) -> SmallVec<[PathBuf; 2]> {
++    list.lines()
++        .map(str::trim)
++        .filter(|line| {
++            !line.is_empty() && !line.starts_with('#') && *line != "copy" && *line != "cut"
++        })
++        .filter(|line| line.get(..6).is_some_and(|start| start.eq_ignore_ascii_case("file:/")))
++        .filter_map(|line| Url::parse(line).ok())
++        .filter(|url| url.scheme() == "file" && url.host_str().is_none()
++            && url.query().is_none() && url.fragment().is_none())
++        .filter_map(|url| url.to_file_path().ok())
++        .filter(|p| p.is_absolute() && p.file_name().is_some() && !p.as_os_str().as_encoded_bytes().contains(&0))
++        .collect()
++}
++
++/// The item for files another program put on the clipboard: the files, and their paths as text so a text field can paste them,
++/// as the macOS pasteboard gives them. `None` for a list with no local file.
++pub(crate) fn item_from_list(list: &str) -> Option<ClipboardItem> {
++    let paths = ExternalPaths(paths_from_list(list));
++    if paths.paths().is_empty() {
++        return None;
++    }
++    let text = plain_text(&paths);
++    Some(ClipboardItem {
++        entries: vec![
++            ClipboardEntry::ExternalPaths(paths),
++            ClipboardEntry::String(ClipboardString::new(text)),
++        ],
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn files(paths: &[&str]) -> ExternalPaths {
++        ExternalPaths(paths.iter().map(PathBuf::from).collect())
++    }
++
++    #[test]
++    fn files_are_offered_as_uri_list_gnome_list_and_text() {
++        let paths = files(&["/home/a/one.txt", "/home/a/with space é.png"]);
++        assert_eq!(
++            uri_list(&paths),
++            "file:///home/a/one.txt\r\nfile:///home/a/with%20space%20%C3%A9.png\r\n"
++        );
++        assert_eq!(
++            gnome_copied_files(&paths),
++            "copy\nfile:///home/a/one.txt\nfile:///home/a/with%20space%20%C3%A9.png"
++        );
++        let item = ClipboardItem {
++            entries: vec![ClipboardEntry::ExternalPaths(paths)],
++        };
++        assert_eq!(
++            bytes_for(&item, "text/plain;charset=utf-8").unwrap(),
++            b"/home/a/one.txt\n/home/a/with space \xC3\xA9.png"
++        );
++        assert!(
++            bytes_for(&item, URI_LIST_MIME_TYPE)
++                .unwrap()
++                .starts_with(b"file:///home/a/one.txt\r\n")
++        );
++    }
++
++    #[test]
++    fn cut_uses_native_markers_and_special_names_roundtrip() {
++        let paths = files(&["/tmp/测试 100% #.txt", "/tmp/sub dir"]);
++        let item = ClipboardItem { entries: vec![
++            ClipboardEntry::ExternalPaths(paths.clone()),
++            ClipboardEntry::String(ClipboardString { text: plain_text(&paths), metadata: Some("linux-files:cut".into()) }),
++        ] };
++        assert_eq!(bytes_for(&item, KDE_CUT_MIME_TYPE).unwrap(), b"1");
++        let value = String::from_utf8(bytes_for(&item, GNOME_COPIED_FILES_MIME_TYPE).unwrap()).unwrap();
++        assert!(value.starts_with("cut\n"));
++        assert_eq!(paths_from_list(&value).as_slice(), paths.paths());
++        assert!(paths_from_list("file://other/etc/test\nfile:///\nfile:a\nfile:///tmp/%00.txt\n/tmp/a\n").is_empty());
++    }
++
++    #[test]
++    fn text_without_files_is_sent_as_before() {
++        let item = ClipboardItem::new_string("hello".into());
++        assert_eq!(bytes_for(&item, "UTF8_STRING").unwrap(), b"hello");
++        assert_eq!(bytes_for(&item, URI_LIST_MIME_TYPE).unwrap(), b"hello");
++        assert!(paths_of(&item).is_none());
++    }
++
++    #[test]
++    fn lists_from_other_programs_give_their_local_files() {
++        // Nautilus and Dolphin: GNOME's list with "cut"; a uri-list with a comment, CRLF ends and a web address
++        let gnome = "cut\nfile:///tmp/a%20b.txt\nfile:///tmp/c";
++        assert_eq!(
++            paths_from_list(gnome).to_vec(),
++            vec![PathBuf::from("/tmp/a b.txt"), PathBuf::from("/tmp/c")]
++        );
++        let uris =
++            "# a comment\r\nfile:///tmp/x\r\nhttps://example.com/y\r\nsmb://server/share/z\r\n";
++        assert_eq!(
++            paths_from_list(uris).to_vec(),
++            vec![PathBuf::from("/tmp/x")]
++        );
++        let item = item_from_list(uris).unwrap();
++        assert_eq!(paths_of(&item).unwrap().paths(), &[PathBuf::from("/tmp/x")]);
++        assert_eq!(item.text().as_deref(), Some("/tmp/x"));
++        assert!(item_from_list("https://example.com\n").is_none());
++    }
++}
+diff --git a/crates/gpui_platform_linux/src/linux/platform.rs b/crates/gpui_platform_linux/src/linux/platform.rs
+index 73d6911..79610aa 100644
+--- a/crates/gpui_platform_linux/src/linux/platform.rs
++++ b/crates/gpui_platform_linux/src/linux/platform.rs
+@@ -1127,6 +1127,29 @@ impl Platform for LinuxPlatform {
+             .read_from_clipboard(&self.clipboard_image_preferences.borrow())
+     }
+
++    #[cfg(target_os = "linux")]
++    fn read_file_clipboard(&self) -> Task<Option<ClipboardItem>> {
++        let executor = self.foreground_executor().background_executor();
++        match &*self.connection.borrow() {
++            #[cfg(feature = "wayland")]
++            DisplayConnection::Wayland(c) => c.read_file_clipboard(&executor),
++            #[cfg(feature = "x11")]
++            DisplayConnection::X11(c) => c.read_file_clipboard(&executor),
++            DisplayConnection::Headless(_) => Task::ready(None),
++        }
++    }
++
++    #[cfg(target_os = "linux")]
++    fn file_clipboard_state(&self) -> (bool, bool) {
++        match &*self.connection.borrow() {
++            #[cfg(feature = "wayland")]
++            DisplayConnection::Wayland(c) => c.file_clipboard_state(),
++            #[cfg(feature = "x11")]
++            DisplayConnection::X11(c) => c.file_clipboard_state(),
++            DisplayConnection::Headless(_) => (false, false),
++        }
++    }
++
+     fn add_recent_document(&self, _path: &Path) {}
+ }
+
+diff --git a/crates/gpui_platform_linux/src/linux/wayland/client.rs b/crates/gpui_platform_linux/src/linux/wayland/client.rs
+index 6704d27..00184a5 100644
+--- a/crates/gpui_platform_linux/src/linux/wayland/client.rs
++++ b/crates/gpui_platform_linux/src/linux/wayland/client.rs
+@@ -85,6 +85,7 @@ use xkbcommon::xkb::{self, KEYMAP_COMPILE_NO_FLAGS, Keycode};
+
+ use super::{
+     display::{WaylandDisplay, refresh_interval_from_millihertz},
++    drag_icon::{DragIcon, DragIconLayout},
+     window::WaylandWindowStatePtr,
+ };
+
+@@ -95,7 +96,7 @@ use crate::linux::{
+     modifiers_from_xkb, new_xkb_context, open_uri_internal, read_fd_with_timeout,
+     reveal_path_internal,
+     wayland::{
+-        clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES},
++        clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, ReceiveData, TEXT_MIME_TYPES},
+         cursor::Cursor,
+         serial::{ActivationContext, Serial, SerialKind, SerialTracker},
+         to_shape,
+@@ -259,6 +260,7 @@ pub(crate) struct Globals {
+     pub(super) decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
+     pub(super) layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
+     pub(super) kde_blur_manager: Option<org_kde_kwin_blur_manager::OrgKdeKwinBlurManager>,
++    pub(super) kwin_frame_blur: bool,
+     pub(super) background_effects_manager:
+         Option<ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1>,
+     text_input_manager: Option<zwp_text_input_manager_v3::ZwpTextInputManagerV3>,
+@@ -311,6 +313,9 @@ impl Globals {
+             decoration_manager: globals.bind(&qh, 1..=1, ()).ok(),
+             layer_shell: globals.bind(&qh, 1..=5, ()).ok(),
+             kde_blur_manager: globals.bind(&qh, 1..=1, ()).ok(),
++            kwin_frame_blur: globals.contents().with_list(|list| {
++                list.iter().any(|global| global.interface == "org_kde_plasma_shell")
++            }),
+             background_effects_manager: globals.bind(&qh, 1..=1, ()).ok(),
+             text_input_manager: globals.bind(&qh, 1..=1, ()).ok(),
+             gesture_manager: globals.bind(&qh, 1..=3, ()).ok(),
+@@ -527,6 +532,53 @@ where
+     }
+ }
+
++fn offer_has_mime_type<T: ReceiveData>(
++    offers: &[DataOffer<T>],
++    is_offer: impl Fn(&T) -> bool,
++    mime_type: &str,
++) -> bool {
++    offers
++        .iter()
++        .any(|offer| is_offer(&offer.inner) && offer.has_mime_type(mime_type))
++}
++
++/// Which of `offers` (oldest first, the last one just announced) to give up when there are more
++/// than a clipboard and a drag can use: one that is neither, else the selection's, which the new
++/// offer is then about to replace.
++fn data_offer_to_evict<Id: PartialEq>(
++    offers: &[Id],
++    selection: Option<&Id>,
++    drag: Option<&Id>,
++) -> Option<usize> {
++    let (_, older) = offers.split_last()?;
++    if older.len() < 2 {
++        return None;
++    }
++    older
++        .iter()
++        .position(|offer| Some(offer) != selection && Some(offer) != drag)
++        .or_else(|| older.iter().position(|offer| Some(offer) != drag))
++}
++
++/// The keys held during a drag of our own over one of our windows, as far as `action` tells them.
++/// `held` are those known so far, and `copy_was_picked` says whether this drag was a copy before.
++///
++/// Mutter keeps the keyboard to itself while a drag runs and sends no window its keys: it picks the
++/// drag's action by them instead. Our windows prefer a move, so a copy means Control is held. Shift
++/// asks for the move that is picked without it too, and cannot be told.
++///
++/// A move alone says nothing: a compositor may take the keyboard away and never look at the keys.
++/// Those held when the drag began stand then.
++fn own_drag_modifiers(held: Modifiers, action: DndAction, copy_was_picked: bool) -> Modifiers {
++    if action == DndAction::Copy {
++        Modifiers::control()
++    } else if copy_was_picked {
++        Modifiers::none()
++    } else {
++        held
++    }
++}
++
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub(crate) enum DataSourceKind {
+     Clipboard,
+@@ -536,7 +588,15 @@ pub(crate) enum DataSourceKind {
+ pub(crate) struct ExternalDrag {
+     source: wl_data_source::WlDataSource,
+     bytes: Vec<u8>,
++    /// Given to our own windows when the drag passes over them, without the pipe read.
++    paths: gpui::ExternalPaths,
++    /// The pointer's last position in `window` before the compositor took it, for the drag's
++    /// first enter: Hyprland reports that enter at the middle of the surface.
++    start_position: Option<Point<Pixels>>,
+     window: WaylandWindowStatePtr,
++    icon: DragIcon,
++    /// The compositor picked a copy for this drag over a window of ours: see `own_drag_modifiers`.
++    copy_was_picked: bool,
+ }
+
+ fn file_uri_list(paths: &FileDragPaths) -> String {
+@@ -714,17 +774,60 @@ impl WaylandClientStatePtr {
+         let source =
+             data_device_manager.create_data_source(&state.globals.qh, DataSourceKind::Drag);
+         source.offer(FILE_LIST_MIME_TYPE.to_string());
++        // Tells this drag's offer from another application's when it enters a window of ours.
++        source.offer(state.clipboard.self_mime());
+         source.set_actions(DndAction::Copy | DndAction::Move);
+-        data_device.start_drag(Some(&source), surface, None, serial.as_raw());
++        // Empty until the pointer leaves the window (`show_drag_icon`): inside it GPUI draws the
++        // drag's view.
++        let icon = DragIcon::new(&state.globals);
++        data_device.start_drag(
++            Some(&source),
++            surface,
++            Some(icon.surface()),
++            serial.as_raw(),
++        );
+
+         state.external_drag = Some(ExternalDrag {
+             source,
+             bytes: uri_list.into_bytes(),
++            paths: gpui::ExternalPaths(
++                paths
++                    .entries()
++                    .iter()
++                    .map(|(path, _)| path.clone())
++                    .collect(),
++            ),
++            start_position: state.mouse_location,
+             window,
++            icon,
++            copy_was_picked: false,
+         });
+         true
+     }
+
++    /// Whether the drag now running was started by `surface`'s window.
++    pub(super) fn is_external_drag_source(&self, surface: &wl_surface::WlSurface) -> bool {
++        self.0.upgrade().is_some_and(|client| {
++            client
++                .borrow()
++                .external_drag
++                .as_ref()
++                .is_some_and(|drag| drag.window.surface().id() == surface.id())
++        })
++    }
++
++    pub(super) fn show_drag_icon(
++        &self,
++        image: &gpui::BgraImage,
++        layout: DragIconLayout,
++        scale: f32,
++    ) -> anyhow::Result<()> {
++        match self.get_client().borrow_mut().external_drag.as_mut() {
++            Some(drag) => drag.icon.show(image, layout, scale),
++            None => Ok(()),
++        }
++    }
++
+     pub(super) fn enable_ime(&self) {
+         let client = self.get_client();
+         let mut state = client.borrow_mut();
+@@ -1505,7 +1608,6 @@ impl WaylandConnection {
+         };
+         if state.mouse_focused_window.is_some() || state.keyboard_focused_window.is_some() {
+             let mime_types = Clipboard::mime_types(&item);
+-            state.clipboard.set(item);
+             let Some(serial) = state.serial_tracker.selection_serial() else {
+                 log::warn!(
+                     "Skipping Wayland clipboard ownership request because no keyboard or pointer press serial has been received"
+@@ -1514,6 +1616,8 @@ impl WaylandConnection {
+             };
+             let data_source = data_device_manager
+                 .create_data_source(&state.globals.qh, DataSourceKind::Clipboard);
++            state.clipboard.set(item);
++            state.clipboard.remember_source(data_source.clone());
+             for mime_type in mime_types {
+                 data_source.offer(mime_type);
+             }
+@@ -1522,6 +1626,14 @@ impl WaylandConnection {
+         }
+     }
+
++    pub(crate) fn file_clipboard_state(&self) -> (bool, bool) {
++        self.0.borrow().clipboard.file_state()
++    }
++
++    pub(crate) fn read_file_clipboard(&self, executor: &gpui::BackgroundExecutor) -> gpui::Task<Option<gpui::ClipboardItem>> {
++        self.0.borrow().clipboard.read_files(executor)
++    }
++
+     pub(crate) fn invalidate_clipboard_reads(&self) {
+         self.0.borrow_mut().clipboard.invalidate_reads();
+     }
+@@ -2114,6 +2226,12 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
+                 // Prevent keyboard events from repeating after opening e.g. a file chooser and closing it quickly
+                 state.repeat.current_id += 1;
+                 state.restore_cursor_after_hide();
++                // The keys are not told to this client any more: one held now (Alt+Tab) may be let
++                // go elsewhere, and a later drop must not see it as still held. A drag of our own
++                // takes the keyboard away too, and needs the keys it began with until it ends.
++                if state.external_drag.is_none() {
++                    state.modifiers = Modifiers::default();
++                }
+
+                 if let Some(window) = keyboard_focused_window {
+                     if let Some(ref mut compose) = state.compose_state {
+@@ -2512,6 +2630,14 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
+                 }
+             }
+             wl_pointer::Event::Leave { .. } => {
++                let last_location = state.mouse_location;
++                if let Some(external_drag) = state
++                    .external_drag
++                    .as_mut()
++                    .filter(|external_drag| external_drag.start_position.is_some())
++                {
++                    external_drag.start_position = last_location;
++                }
+                 if let Some(focused_window) = state.mouse_focused_window.clone() {
+                     let input = PlatformInput::MouseExited(MouseExitEvent {
+                         position: state.mouse_location.unwrap(),
+@@ -2951,10 +3077,20 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
+         match event {
+             // Clipboard
+             wl_data_device::Event::DataOffer { id: data_offer } => {
++                // A drag's offer is destroyed when the drag leaves or drops.
++                state.data_offers.retain(|offer| offer.inner.is_alive());
+                 state.data_offers.push(DataOffer::new(data_offer));
+-                if state.data_offers.len() > 2 {
+-                    // At most we store a clipboard offer and a drag and drop offer.
+-                    state.data_offers.remove(0).inner.destroy();
++                // At most we store a clipboard offer and a drag and drop offer.
++                let offers = state
++                    .data_offers
++                    .iter()
++                    .map(|offer| offer.inner.id())
++                    .collect::<Vec<_>>();
++                let selection = state.clipboard.offer().map(|offer| offer.inner.id());
++                let drag = state.drag.data_offer.as_ref().map(|offer| offer.id());
++                if let Some(index) = data_offer_to_evict(&offers, selection.as_ref(), drag.as_ref())
++                {
++                    state.data_offers.remove(index).inner.destroy();
+                 }
+             }
+             wl_data_device::Event::Selection { id: data_offer } => {
+@@ -2986,8 +3122,57 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
+                     let uri_read_generation =
+                         state.drag.begin_uri_read(Point::new(x.into(), y.into()));
+
+-                    const ACTIONS: DndAction = DndAction::Copy;
+-                    data_offer.set_actions(ACTIONS, ACTIONS);
++                    // Reading our own offer back through the pipe would leave the drag without a
++                    // window until the read finished: no preview, and a release meanwhile dropped
++                    // nothing. `external_drag` alone does not make the offer ours: a compositor
++                    // that refused `start_drag` need not say so, and the drag stays recorded.
++                    let self_mime = state.clipboard.self_mime();
++                    let is_own_offer = offer_has_mime_type(
++                        &state.data_offers,
++                        |offer| offer.id() == data_offer.id(),
++                        &self_mime,
++                    );
++                    if is_own_offer {
++                        // Both, so that the compositor can answer with the one the held keys ask
++                        // for: see `own_drag_modifiers`.
++                        data_offer.set_actions(DndAction::Copy | DndAction::Move, DndAction::Move);
++                    } else {
++                        data_offer.set_actions(DndAction::Copy, DndAction::Copy);
++                    }
++                    if let Some((paths, start_position)) = state
++                        .external_drag
++                        .as_mut()
++                        .filter(|_| is_own_offer)
++                        .map(|external_drag| {
++                            let is_source_window = external_drag.window.ptr_eq(&drag_window);
++                            if is_source_window {
++                                // GPUI draws the drag's view here: the picture would be a second.
++                                external_drag.icon.hide();
++                            }
++                            (
++                                external_drag.paths.clone(),
++                                external_drag
++                                    .start_position
++                                    .take()
++                                    .filter(|_| is_source_window),
++                            )
++                        })
++                    {
++                        if let Some(start_position) = start_position {
++                            state.drag.position = start_position;
++                        }
++                        let input = state.drag.complete_uri_read(
++                            uri_read_generation,
++                            data_offer,
++                            drag_window,
++                            paths,
++                        );
++                        drop(state);
++                        if let Some((drag_window, input)) = input {
++                            drag_window.handle_input(input);
++                        }
++                        return;
++                    }
+
+                     let pipe = Pipe::new().unwrap();
+                     data_offer.receive(FILE_LIST_MIME_TYPE.to_string(), unsafe {
+@@ -3022,17 +3207,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
+                                 }
+                             };
+
+-                            let paths: SmallVec<[_; 2]> = file_list
+-                                .lines()
+-                                .filter_map(|path| Url::parse(path).log_err())
+-                                .filter_map(|url| match url.to_file_path() {
+-                                    Ok(url) => Some(url),
+-                                    Err(()) => {
+-                                        log::error!("Failed turn {url:?} into a file path");
+-                                        None
+-                                    }
+-                                })
+-                                .collect();
++                            let paths: SmallVec<[_; 2]> = crate::linux::clipboard_files::paths_from_list(&file_list);
+
+                             // Prevent dropping text from other programs.
+                             if paths.is_empty() {
+@@ -3103,6 +3278,44 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for WaylandClientStatePtr {
+         let client = this.get_client();
+         let mut state = client.borrow_mut();
+
++        if let wl_data_offer::Event::Action {
++            dnd_action: WEnum::Value(action),
++        } = event
++        {
++            let self_mime = state.clipboard.self_mime();
++            let is_own_drag = state.external_drag.is_some()
++                && state.drag.data_offer.as_ref() == Some(data_offer)
++                && offer_has_mime_type(
++                    &state.data_offers,
++                    |offer| offer.id() == data_offer.id(),
++                    &self_mime,
++                );
++            // A compositor that leaves the keyboard with the window tells the keys themselves.
++            if !is_own_drag || state.keyboard_focused_window.is_some() {
++                return;
++            }
++            let held = state.modifiers;
++            let Some(external_drag) = state.external_drag.as_mut() else {
++                return;
++            };
++            let modifiers = own_drag_modifiers(held, action, external_drag.copy_was_picked);
++            external_drag.copy_was_picked |= action == DndAction::Copy;
++            if held == modifiers {
++                return;
++            }
++            state.modifiers = modifiers;
++            let input = PlatformInput::ModifiersChanged(ModifiersChangedEvent {
++                modifiers,
++                capslock: state.capslock,
++            });
++            let window = state.drag.window.clone();
++            drop(state);
++            if let Some(window) = window {
++                window.handle_input(input);
++            }
++            return;
++        }
++
+         if let wl_data_offer::Event::Offer { mime_type } = event {
+             // Drag and drop
+             if mime_type == FILE_LIST_MIME_TYPE {
+@@ -3140,6 +3353,7 @@ impl Dispatch<wl_data_source::WlDataSource, DataSourceKind> for WaylandClientSta
+                 state.clipboard.send(mime_type, fd);
+             }
+             (DataSourceKind::Clipboard, wl_data_source::Event::Cancelled) => {
++                state.clipboard.cancelled(data_source);
+                 data_source.destroy();
+             }
+             (DataSourceKind::Drag, wl_data_source::Event::Send { fd, .. }) => {
+@@ -3153,10 +3367,22 @@ impl Dispatch<wl_data_source::WlDataSource, DataSourceKind> for WaylandClientSta
+                 DataSourceKind::Drag,
+                 wl_data_source::Event::DndFinished | wl_data_source::Event::Cancelled,
+             ) => {
++                // (a drag that ended before the one now running: it must not end that one)
++                if state
++                    .external_drag
++                    .as_ref()
++                    .is_none_or(|external_drag| &external_drag.source != data_source)
++                {
++                    data_source.destroy();
++                    return;
++                }
+                 let Some(external_drag) = state.external_drag.take() else {
+                     return;
+                 };
+                 external_drag.source.destroy();
++                if state.keyboard_focused_window.is_none() {
++                    state.modifiers = Modifiers::default();
++                }
+
+                 let input = PlatformInput::FileDrop(FileDropEvent::Ended);
+                 drop(state);
+@@ -3283,6 +3509,58 @@ mod tests {
+
+     use super::*;
+
++    #[test]
++    fn a_copy_picked_for_our_own_drag_means_control_is_held() {
++        let none = Modifiers::none();
++        let control = Modifiers::control();
++        assert_eq!(own_drag_modifiers(none, DndAction::Copy, false), control);
++        assert_eq!(own_drag_modifiers(control, DndAction::Copy, true), control);
++        // Let go again.
++        assert_eq!(own_drag_modifiers(control, DndAction::Move, true), none);
++        assert_eq!(own_drag_modifiers(control, DndAction::None, true), none);
++    }
++
++    #[test]
++    fn a_move_alone_leaves_the_keys_the_drag_began_with() {
++        let control = Modifiers::control();
++        assert_eq!(own_drag_modifiers(control, DndAction::Move, false), control);
++        assert_eq!(
++            own_drag_modifiers(Modifiers::none(), DndAction::Move, false),
++            Modifiers::none()
++        );
++    }
++
++    #[test]
++    fn only_an_offer_with_our_own_type_is_our_drag() {
++        struct Offer(u32);
++        impl ReceiveData for Offer {
++            fn receive_data(&self, _: String, _: BorrowedFd<'_>) {}
++        }
++        let mut ours = DataOffer::new(Offer(1));
++        ours.add_mime_type(FILE_LIST_MIME_TYPE.to_string());
++        ours.add_mime_type("pid/1".to_string());
++        let mut other = DataOffer::new(Offer(2));
++        other.add_mime_type(FILE_LIST_MIME_TYPE.to_string());
++        let offers = [ours, other];
++        assert!(offer_has_mime_type(&offers, |offer| offer.0 == 1, "pid/1"));
++        // Another application's drag while one of ours is still recorded.
++        assert!(!offer_has_mime_type(&offers, |offer| offer.0 == 2, "pid/1"));
++        assert!(!offer_has_mime_type(&offers, |offer| offer.0 == 3, "pid/1"));
++    }
++
++    #[test]
++    fn a_drag_offer_does_not_evict_the_selection() {
++        // The clipboard's and one drag's: nothing to give up.
++        assert_eq!(data_offer_to_evict(&[1, 2], Some(&1), None), None);
++        // A drag whose offer was never taken, then another drag.
++        assert_eq!(data_offer_to_evict(&[1, 2, 3], Some(&1), None), Some(1));
++        // A replaced selection goes first.
++        assert_eq!(data_offer_to_evict(&[1, 2, 3], Some(&2), None), Some(0));
++        // A new selection while a drag is over the window: the drag keeps its offer.
++        assert_eq!(data_offer_to_evict(&[1, 2, 3], Some(&1), Some(&2)), Some(0));
++        assert_eq!(data_offer_to_evict::<u32>(&[], None, None), None);
++    }
++
+     #[test]
+     fn ascii_ranges_map_one_to_one() {
+         assert_eq!(utf8_byte_range_to_utf16_range("abc", 1, 2), Some(1..2));
+diff --git a/crates/gpui_platform_linux/src/linux/wayland/clipboard.rs b/crates/gpui_platform_linux/src/linux/wayland/clipboard.rs
+index 0511f19..b9921a9 100644
+--- a/crates/gpui_platform_linux/src/linux/wayland/clipboard.rs
++++ b/crates/gpui_platform_linux/src/linux/wayland/clipboard.rs
+@@ -9,6 +9,7 @@ use filedescriptor::Pipe;
+ use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
+ use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
+
++use crate::linux::clipboard_files as files;
+ use crate::linux::platform::{PIPE_READ_TIMEOUT, clipboard_image, read_fd_with_timeout};
+ use gpui::{ClipboardImagePreferences, ClipboardItem, Image, ImageFormat};
+
+@@ -26,6 +27,7 @@ pub(crate) struct Clipboard {
+     connection: Connection,
+     loop_handle: LoopHandle<'static, ()>,
+     self_mime: String,
++    file_source: Option<wayland_client::protocol::wl_data_source::WlDataSource>,
+
+     // Internal clipboard
+     contents: Option<ClipboardItem>,
+@@ -73,7 +75,7 @@ impl<T: ReceiveData> DataOffer<T> {
+         self.mime_types.push(mime_type)
+     }
+
+-    fn has_mime_type(&self, mime_type: &str) -> bool {
++    pub(super) fn has_mime_type(&self, mime_type: &str) -> bool {
+         self.mime_types.iter().any(|t| t == mime_type)
+     }
+
+@@ -150,6 +152,7 @@ impl Clipboard {
+             self_mime: format!("pid/{}", std::process::id()),
+
+             contents: None,
++            file_source: None,
+             primary_contents: None,
+
+             cached_read: None,
+@@ -159,6 +162,41 @@ impl Clipboard {
+         }
+     }
+
++    pub(super) fn remember_source(&mut self, source: wayland_client::protocol::wl_data_source::WlDataSource) {
++        self.file_source = Some(source);
++    }
++
++    pub(super) fn cancelled(&mut self, source: &wayland_client::protocol::wl_data_source::WlDataSource) {
++        if self.file_source.as_ref() == Some(source) {
++            self.file_source = None;
++        }
++    }
++
++    pub(super) fn file_state(&self) -> (bool, bool) {
++        if self.file_source.is_some() {
++            return (self.contents.as_ref().and_then(files::paths_of).is_some(), true);
++        }
++        let offered = self.current_offer.as_ref().is_some_and(|o|
++            o.has_mime_type(files::URI_LIST_MIME_TYPE) || o.has_mime_type(files::GNOME_COPIED_FILES_MIME_TYPE));
++        (offered, false)
++    }
++
++    pub(super) fn read_files(&self, executor: &gpui::BackgroundExecutor) -> gpui::Task<Option<ClipboardItem>> {
++        if self.file_source.is_some() {
++            return gpui::Task::ready(self.contents.clone());
++        }
++        let Some(offer) = self.current_offer.clone() else { return gpui::Task::ready(None) };
++        let connection = self.connection.clone();
++        executor.spawn(async move {
++            [files::URI_LIST_MIME_TYPE, files::GNOME_COPIED_FILES_MIME_TYPE].iter()
++                .filter(|mime| offer.has_mime_type(mime))
++                .find_map(|mime| {
++                    let bytes = offer.read_bytes(&connection, mime)?;
++                    files::item_from_list(std::str::from_utf8(&bytes).ok()?)
++                })
++        })
++    }
++
+     pub(super) fn set(&mut self, item: ClipboardItem) {
+         self.contents = Some(item);
+     }
+@@ -172,6 +210,10 @@ impl Clipboard {
+         self.current_offer = data_offer;
+     }
+
++    pub(super) fn offer(&self) -> Option<&DataOffer<WlDataOffer>> {
++        self.current_offer.as_ref()
++    }
++
+     pub(super) fn set_primary_offer(
+         &mut self,
+         data_offer: Option<DataOffer<ZwpPrimarySelectionOfferV1>>,
+@@ -187,6 +229,9 @@ impl Clipboard {
+     /// The mime types to offer for `item`: its image's, then text.
+     pub(super) fn mime_types(item: &ClipboardItem) -> Vec<String> {
+         let mut types = Vec::new();
++        if files::paths_of(item).is_some() {
++            types.extend(files::FILE_TYPES.map(str::to_owned));
++        }
+         if let Some(image) = clipboard_image(item) {
+             types.push(image.format.mime_type().to_string());
+         }
+@@ -200,7 +245,11 @@ impl Clipboard {
+         let Some(contents) = self.contents.as_ref() else {
+             return;
+         };
+-        if let Some(image) = clipboard_image(contents)
++        if files::FILE_TYPES.contains(&mime_type.as_str())
++            && let Some(bytes) = files::bytes_for(contents, &mime_type)
++        {
++            self.send_bytes(fd, bytes);
++        } else if let Some(image) = clipboard_image(contents)
+             && image.format.mime_type() == mime_type
+         {
+             self.send_bytes(fd, image.bytes.clone());
+diff --git a/crates/gpui_platform_linux/src/linux/wayland/drag_icon.rs b/crates/gpui_platform_linux/src/linux/wayland/drag_icon.rs
+new file mode 100644
+index 0000000..f46f9a7
+--- /dev/null
++++ b/crates/gpui_platform_linux/src/linux/wayland/drag_icon.rs
+@@ -0,0 +1,272 @@
++//! The picture a drag shows while it is over other applications. The compositor moves it with the
++//! pointer; over the window the drag came from, GPUI draws the drag's view itself and the picture
++//! is hidden.
++
++use std::{
++    fs::File,
++    io::Write as _,
++    os::fd::{AsFd as _, FromRawFd as _},
++};
++
++use anyhow::Context as _;
++use gpui::{BgraImage, Bounds, DevicePixels, Pixels, Point, Size, point, size};
++use wayland_client::{
++    Proxy as _,
++    protocol::{wl_buffer, wl_shm, wl_surface},
++};
++use wayland_protocols::wp::viewporter::client::wp_viewport;
++
++use crate::linux::Globals;
++
++/// Where an icon stands and how large its buffer is.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(super) struct DragIconLayout {
++    /// The icon's top left relative to the pointer, in surface coordinates.
++    offset: Point<i32>,
++    /// In surface coordinates.
++    size: Size<i32>,
++    pub(super) buffer_size: Size<DevicePixels>,
++}
++
++impl DragIconLayout {
++    /// `None` for an icon with nothing to show.
++    pub(super) fn new(bounds: Bounds<Pixels>, scale: f32) -> Option<Self> {
++        let offset = point(
++            f32::from(bounds.origin.x).round() as i32,
++            f32::from(bounds.origin.y).round() as i32,
++        );
++        let size = size(
++            whole_length(f32::from(bounds.size.width), scale)?,
++            whole_length(f32::from(bounds.size.height), scale)?,
++        );
++        Some(Self {
++            offset,
++            size,
++            buffer_size: size.map(|length| DevicePixels((length as f32 * scale).round() as i32)),
++        })
++    }
++}
++
++/// The length of a surface that holds `length`: a surface is a whole number of units long, and a
++/// little more of it is taken where that also makes a whole number of device pixels, since the
++/// compositor would otherwise stretch the picture by a fraction of a pixel and blur it.
++fn whole_length(length: f32, scale: f32) -> Option<i32> {
++    if !(length > 0. && scale > 0.) {
++        return None;
++    }
++    let shortest = length.ceil() as i32;
++    let is_whole = |length: &i32| {
++        let device_length = *length as f32 * scale;
++        (device_length - device_length.round()).abs() < 0.01
++    };
++    Some(
++        (shortest..shortest.saturating_add(20))
++            .find(is_whole)
++            .unwrap_or(shortest),
++    )
++}
++
++/// The surface given to `wl_data_device.start_drag`. Destroyed with the drag.
++pub(super) struct DragIcon {
++    globals: Globals,
++    surface: wl_surface::WlSurface,
++    viewport: Option<wp_viewport::WpViewport>,
++    /// What the surface shows. Kept until the next one is committed: the compositor may read it.
++    buffer: Option<wl_buffer::WlBuffer>,
++    /// Where the surface is now: a surface is told how far to move, not where to.
++    offset: Point<i32>,
++}
++
++impl DragIcon {
++    pub(super) fn new(globals: &Globals) -> Self {
++        let surface = globals.compositor.create_surface(&globals.qh, ());
++        let viewport = globals
++            .viewporter
++            .as_ref()
++            .map(|viewporter| viewporter.get_viewport(&surface, &globals.qh, ()));
++        Self {
++            globals: globals.clone(),
++            surface,
++            viewport,
++            buffer: None,
++            offset: Point::default(),
++        }
++    }
++
++    pub(super) fn surface(&self) -> &wl_surface::WlSurface {
++        &self.surface
++    }
++
++    pub(super) fn show(
++        &mut self,
++        image: &BgraImage,
++        layout: DragIconLayout,
++        scale: f32,
++    ) -> anyhow::Result<()> {
++        anyhow::ensure!(
++            image.size() == layout.buffer_size,
++            "the drag icon's picture does not have its size"
++        );
++        // Only a viewport can show a buffer at a scale that is not whole.
++        anyhow::ensure!(
++            self.viewport.is_some() || scale.fract() == 0.,
++            "the compositor has no viewporter for a drag icon at scale {scale}"
++        );
++        self.commit(image.as_bytes(), layout, scale as i32)
++    }
++
++    /// Takes the picture away until the next [`Self::show`]. A transparent pixel does it: a drag
++    /// icon without a buffer is unmapped, and compositors differ in whether it can come back.
++    pub(super) fn hide(&mut self) {
++        if self.buffer.is_none() {
++            return;
++        }
++        let layout = DragIconLayout {
++            offset: self.offset,
++            size: size(1, 1),
++            buffer_size: size(DevicePixels(1), DevicePixels(1)),
++        };
++        if let Err(error) = self.commit(&[0; 4], layout, 1) {
++            log::warn!("Failed to hide the drag icon: {error:#}");
++        }
++    }
++
++    fn commit(
++        &mut self,
++        pixels: &[u8],
++        layout: DragIconLayout,
++        buffer_scale: i32,
++    ) -> anyhow::Result<()> {
++        let buffer = self.create_buffer(pixels, layout.buffer_size)?;
++        let moved = layout.offset - self.offset;
++        if self.surface.version() >= wl_surface::REQ_OFFSET_SINCE {
++            self.surface.attach(Some(&buffer), 0, 0);
++            self.surface.offset(moved.x, moved.y);
++        } else {
++            self.surface.attach(Some(&buffer), moved.x, moved.y);
++        }
++        if let Some(viewport) = &self.viewport {
++            viewport.set_destination(layout.size.width, layout.size.height);
++        } else {
++            self.surface.set_buffer_scale(buffer_scale);
++        }
++        self.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
++        self.surface.commit();
++        self.offset = layout.offset;
++        if let Some(previous) = self.buffer.replace(buffer) {
++            previous.destroy();
++        }
++        Ok(())
++    }
++
++    fn create_buffer(
++        &self,
++        pixels: &[u8],
++        size: Size<DevicePixels>,
++    ) -> anyhow::Result<wl_buffer::WlBuffer> {
++        let (width, height) = (size.width.0, size.height.0);
++        let stride = width.checked_mul(4).context("the drag icon is too wide")?;
++        let length = i32::try_from(pixels.len()).context("the drag icon is too large")?;
++        anyhow::ensure!(
++            length > 0 && stride.checked_mul(height) == Some(length),
++            "the drag icon's pixels do not fill it"
++        );
++        let mut file = create_memory_file()?;
++        file.write_all(pixels)
++            .context("failed to write the drag icon")?;
++        let pool = self
++            .globals
++            .shm
++            .create_pool(file.as_fd(), length, &self.globals.qh, ());
++        // Premultiplied, blue first in memory: what the renderer reads back.
++        let buffer = pool.create_buffer(
++            0,
++            width,
++            height,
++            stride,
++            wl_shm::Format::Argb8888,
++            &self.globals.qh,
++            (),
++        );
++        // The buffer keeps the memory.
++        pool.destroy();
++        Ok(buffer)
++    }
++}
++
++impl Drop for DragIcon {
++    fn drop(&mut self) {
++        if let Some(viewport) = self.viewport.take() {
++            viewport.destroy();
++        }
++        self.surface.destroy();
++        if let Some(buffer) = self.buffer.take() {
++            buffer.destroy();
++        }
++    }
++}
++
++fn create_memory_file() -> anyhow::Result<File> {
++    // SAFETY: The name is a valid C string, and the descriptor is checked before it is owned.
++    let fd = unsafe { libc::memfd_create(c"gpui-drag-icon".as_ptr(), libc::MFD_CLOEXEC) };
++    if fd < 0 {
++        return Err(std::io::Error::last_os_error()).context("failed to create a memory file");
++    }
++    // SAFETY: `memfd_create` returned this descriptor, and nothing else owns it.
++    Ok(unsafe { File::from_raw_fd(fd) })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use gpui::px;
++    use std::io::{Read as _, Seek as _};
++
++    fn layout(x: f32, y: f32, width: f32, height: f32, scale: f32) -> Option<DragIconLayout> {
++        DragIconLayout::new(
++            Bounds::new(point(px(x), px(y)), size(px(width), px(height))),
++            scale,
++        )
++    }
++
++    #[test]
++    fn an_icon_at_a_whole_scale_has_the_size_of_the_view() {
++        let layout = layout(-34.4, -20., 100.2, 30., 2.).expect("an icon");
++        assert_eq!(layout.offset, point(-34, -20));
++        assert_eq!(layout.size, size(101, 30));
++        assert_eq!(
++            layout.buffer_size,
++            size(DevicePixels(202), DevicePixels(60))
++        );
++    }
++
++    #[test]
++    fn an_icon_at_a_fractional_scale_grows_to_whole_device_pixels() {
++        for scale in [1.25, 1.5, 1.75, 1.2] {
++            for length in 1..200 {
++                let layout = layout(0., 0., length as f32, 30., scale).expect("an icon");
++                let device_length = layout.size.width as f32 * scale;
++                assert!(layout.size.width >= length);
++                assert!((device_length - layout.buffer_size.width.0 as f32).abs() < 0.01);
++            }
++        }
++    }
++
++    #[test]
++    fn a_view_without_a_size_has_no_icon() {
++        assert_eq!(layout(0., 0., 0., 30., 1.), None);
++        assert_eq!(layout(0., 0., 30., 0., 1.), None);
++        assert_eq!(layout(0., 0., 30., f32::NAN, 1.), None);
++        assert_eq!(layout(0., 0., 30., 30., 0.), None);
++    }
++
++    #[test]
++    fn a_memory_file_holds_what_is_written() {
++        let mut file = create_memory_file().expect("a memory file");
++        file.write_all(&[1, 2, 3, 4]).expect("written");
++        file.rewind().expect("rewound");
++        let mut read = Vec::new();
++        file.read_to_end(&mut read).expect("read");
++        assert_eq!(read, [1, 2, 3, 4]);
++    }
++}
+diff --git a/crates/gpui_platform_linux/src/linux/wayland/window.rs b/crates/gpui_platform_linux/src/linux/wayland/window.rs
+index e5e9d5a..472edf7 100644
+--- a/crates/gpui_platform_linux/src/linux/wayland/window.rs
++++ b/crates/gpui_platform_linux/src/linux/wayland/window.rs
+@@ -31,7 +31,9 @@ use wayland_protocols::{
+ use wayland_protocols_plasma::blur::client::org_kde_kwin_blur;
+ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
+
+-use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
++use crate::linux::wayland::{
++    display::WaylandDisplay, drag_icon::DragIconLayout, serial::SerialKind,
++};
+ use crate::linux::{
+     Globals, ImeInput, Output, PendingActivation, WaylandClientStatePtr, get_window,
+ };
+@@ -2123,8 +2125,8 @@ impl PlatformWindow for WaylandWindow {
+         }
+     }
+
+-    fn can_start_external_drag(&self) -> bool {
+-        true
++    fn external_drag_start(&self) -> gpui::ExternalDragStart {
++        gpui::ExternalDragStart::Immediately
+     }
+
+     fn start_external_drag(&self, payload: &ExternalDragPayload) -> bool {
+@@ -2132,6 +2134,29 @@ impl PlatformWindow for WaylandWindow {
+         state.client.start_external_drag(&state.surface, payload)
+     }
+
++    fn needs_external_drag_icon(&self) -> bool {
++        let state = self.borrow();
++        state.client.is_external_drag_source(&state.surface)
++    }
++
++    fn set_external_drag_icon(&self, icon: &gpui::ExternalDragIcon) {
++        let mut state = self.borrow_mut();
++        let state = &mut *state;
++        let Some(layout) = DragIconLayout::new(icon.bounds, state.scale) else {
++            return;
++        };
++        let Some(renderer) = &mut state.renderer else {
++            return;
++        };
++        // The drag goes on without its picture.
++        if let Err(error) = renderer
++            .render_to_image(icon.scene, layout.buffer_size)
++            .and_then(|image| state.client.show_drag_icon(&image, layout, state.scale))
++        {
++            log::warn!("Failed to draw the drag icon: {error:#}");
++        }
++    }
++
+     fn start_window_resize(&self, edge: gpui::ResizeEdge) {
+         let state = self.borrow();
+         if let Some(toplevel) = state.surface_state.toplevel() {
+@@ -2447,7 +2472,16 @@ fn update_window(mut state: RefMut<WaylandWindowState>) {
+                 state.background_effects = Some(background_effects);
+             }
+
+-            add_rounded_rect(area, state.client_corner_radii, |x, y, width, height| {
++            // KWin 6.8 applies the region relative to xdg window geometry. With a
++            // client shadow the inset would otherwise be applied twice, leaving
++            // clear strips along the left and top. Other compositors expect
++            // surface-local coordinates, including the transparent margin.
++            let blur_area = if state.globals.kwin_frame_blur && state.decorations == WindowDecorations::Client {
++                area.map_origin(|_| 0)
++            } else {
++                area
++            };
++            add_rounded_rect(blur_area, state.client_corner_radii, |x, y, width, height| {
+                 region.add(x, y, width, height);
+             });
+
+diff --git a/crates/gpui_platform_linux/src/linux/wayland.rs b/crates/gpui_platform_linux/src/linux/wayland.rs
+index 51354da..5a7df63 100644
+--- a/crates/gpui_platform_linux/src/linux/wayland.rs
++++ b/crates/gpui_platform_linux/src/linux/wayland.rs
+@@ -2,6 +2,7 @@ mod client;
+ mod clipboard;
+ mod cursor;
+ mod display;
++mod drag_icon;
+ mod popup;
+ mod serial;
+ mod window;
+diff --git a/crates/gpui_platform_linux/src/linux/x11/client.rs b/crates/gpui_platform_linux/src/linux/x11/client.rs
+index 1666f2f..96ebf69 100644
+--- a/crates/gpui_platform_linux/src/linux/x11/client.rs
++++ b/crates/gpui_platform_linux/src/linux/x11/client.rs
+@@ -10,7 +10,6 @@ use gpui_util::{
+     ResultExt as _,
+     collections::{FxHashMap, FxHashSet},
+ };
+-use http_client::Url;
+ use log::Level;
+ use smallvec::SmallVec;
+ use std::{
+@@ -248,6 +247,7 @@ pub(crate) struct X11ClientState {
+     pub(crate) clipboard: Clipboard,
+     pub(crate) clipboard_item: Option<ClipboardItem>,
+     xdnd_state: Xdnd,
++    drag_source: Option<super::drag_source::Source>,
+ }
+
+ #[derive(Clone)]
+@@ -264,6 +264,9 @@ impl X11ClientStatePtr {
+         };
+         let mut state = client.0.borrow_mut();
+
++        if state.drag_source.as_ref().is_some_and(|d| d.source == x_window) {
++            state.stop_file_drag();
++        }
+         if let Some(window_ref) = state.windows.remove(&x_window)
+             && let Some(RefreshState::PeriodicRefresh {
+                 event_loop_token, ..
+@@ -579,6 +582,7 @@ impl X11Connection {
+                 clipboard,
+                 clipboard_item: None,
+                 xdnd_state: Xdnd::default(),
++                drag_source: None,
+             })
+         })));
+         // From here on, `Drop` removes whatever was registered if a later step fails.
+@@ -901,6 +905,15 @@ impl X11Client {
+         }
+     }
+
++    pub(super) fn begin_file_drag(&self, source: u32, payload: &gpui::ExternalDragPayload) -> bool {
++        let mut state = self.0.borrow_mut();
++        state.stop_file_drag();
++        let conn = &state.xcb_connection;
++        let root = conn.setup().roots[state.x_root_index].root;
++        state.drag_source = super::drag_source::Source::begin(conn, &state.atoms, root, source, payload);
++        state.drag_source.is_some()
++    }
++
+     pub(crate) fn get_window(&self, win: xproto::Window) -> Option<X11WindowStatePtr> {
+         let state = self.0.borrow();
+         state
+@@ -934,7 +947,7 @@ impl X11Client {
+             }
+             Event::ClientMessage(event) => {
+                 let window = self.get_window(event.window)?;
+-                let [atom, _, arg2, arg3, arg4] = event.data.as_data32();
++                let [atom, _, arg2, arg3, _] = event.data.as_data32();
+                 let delete_window_atom = self.0.borrow().atoms.WM_DELETE_WINDOW;
+
+                 if atom == delete_window_atom {
+@@ -955,7 +968,16 @@ impl X11Client {
+                         })
+                 }
+
+-                if event.type_ == state.atoms.XdndEnter {
++                if event.type_ == state.atoms.XdndStatus {
++                    let s = &mut *state;
++                    if let Some(drag) = &mut s.drag_source {
++                        drag.status(event.window, event.data.as_data32(), &s.atoms);
++                    }
++                } else if event.type_ == state.atoms.XdndFinished {
++                    if state.drag_source.as_ref().is_some_and(|d| d.finished(event.window, atom)) {
++                        state.stop_file_drag();
++                    }
++                } else if event.type_ == state.atoms.XdndEnter {
+                     state.xdnd_state.other_window = atom;
+                     let atoms = &state.atoms;
+                     let supported_text = [
+@@ -1015,7 +1037,7 @@ impl X11Client {
+                         &state.atoms,
+                         event.window,
+                         state.xdnd_state.other_window,
+-                        arg4,
++                        state.atoms.XdndActionCopy,
+                     );
+                     let position = state.xdnd_state.position;
+                     drop(state);
+@@ -1035,6 +1057,12 @@ impl X11Client {
+                     self.0.borrow_mut().xdnd_state = Xdnd::default();
+                 }
+             }
++            Event::SelectionRequest(event) => {
++                let s = self.0.borrow();
++                if let Some(drag) = &s.drag_source {
++                    drag.answer(&s.xcb_connection, &s.atoms, event);
++                }
++            }
+             Event::SelectionNotify(event) => {
+                 let window = self.get_window(event.requestor)?;
+                 let state = self.0.borrow_mut();
+@@ -1046,25 +1074,15 @@ impl X11Client {
+                         state.atoms.XDND_DATA,
+                         AtomEnum::ANY,
+                         0,
+-                        1024,
++                        4 * 1024 * 1024,
+                     ),
+                 )
+                 .log_err();
+                 let Some(reply) = reply else {
+                     return Some(());
+                 };
+-                if let Ok(file_list) = str::from_utf8(&reply.value) {
+-                    let paths: SmallVec<[_; 2]> = file_list
+-                        .lines()
+-                        .filter_map(|path| Url::parse(path).log_err())
+-                        .filter_map(|url| match url.to_file_path() {
+-                            Ok(url) => Some(url),
+-                            Err(()) => {
+-                                log::error!("Failed turn {url:?} into a file path");
+-                                None
+-                            }
+-                        })
+-                        .collect();
++                if reply.bytes_after == 0 && let Ok(file_list) = str::from_utf8(&reply.value) {
++                    let paths: SmallVec<[_; 2]> = crate::linux::clipboard_files::paths_from_list(&file_list);
+                     let input = PlatformInput::FileDrop(FileDropEvent::Entered {
+                         position: state.xdnd_state.position,
+                         paths: gpui::ExternalPaths(paths),
+@@ -1244,6 +1262,12 @@ impl X11Client {
+                     }
+                     keystroke
+                 };
++                if keystroke.key == "escape" && state.drag_source.as_ref().is_some_and(|d| d.source == event.event && d.dropped.is_none()) {
++                    state.stop_file_drag();
++                    drop(state);
++                    window.handle_input(PlatformInput::FileDrop(FileDropEvent::Ended));
++                    return Some(());
++                }
+                 drop(state);
+                 window.handle_input(PlatformInput::KeyDown(gpui::KeyDownEvent {
+                     keystroke,
+@@ -1365,6 +1389,31 @@ impl X11Client {
+                 match button_or_scroll_from_event_detail(event.detail) {
+                     Some(ButtonOrScroll::Button(button)) => {
+                         let click_count = state.current_count;
++                        let s = &mut *state;
++                        let mut end_drag = false;
++                        if button == MouseButton::Left
++                            && let Some(drag) = &mut s.drag_source
++                            && drag.source == event.event && drag.dropped.is_none()
++                        {
++                            end_drag = true;
++                            if drag.release(&s.xcb_connection, &s.atoms, event.time) {
++                                let when = drag.dropped;
++                                let weak = s.this.clone();
++                                let executor = s.common.borrow().foreground_executor.clone();
++                                let timer = executor.background_executor().timer(Duration::from_secs(10));
++                                executor.spawn(async move {
++                                    timer.await;
++                                    if let Some(client) = weak.get_client() {
++                                        let mut s = client.0.borrow_mut();
++                                        if s.drag_source.as_ref().is_some_and(|d| d.dropped == when) {
++                                            s.stop_file_drag();
++                                        }
++                                    }
++                                }).detach();
++                            } else {
++                                s.drag_source = None;
++                            }
++                        }
+                         drop(state);
+                         window.handle_input(PlatformInput::MouseUp(gpui::MouseUpEvent {
+                             button,
+@@ -1372,6 +1421,9 @@ impl X11Client {
+                             modifiers,
+                             click_count,
+                         }));
++                        if end_drag {
++                            window.handle_input(PlatformInput::FileDrop(FileDropEvent::Ended));
++                        }
+                     }
+                     Some(ButtonOrScroll::Scroll(_)) => {}
+                     None => {}
+@@ -1426,6 +1478,15 @@ impl X11Client {
+                 }
+
+                 state = self.0.borrow_mut();
++                let s = &mut *state;
++                if let Some(drag) = &mut s.drag_source
++                    && drag.source == event.event
++                    && let Some(change) = drag.motion(&s.xcb_connection, &s.atoms, event.time, position)
++                {
++                    drop(state);
++                    window.handle_input(PlatformInput::FileDrop(change));
++                    state = self.0.borrow_mut();
++                }
+                 if let Some(pointer) = state.pointer_device_states.get_mut(&event.sourceid) {
+                     let scroll_delta = get_scroll_delta_and_update_state(pointer, &event);
+                     drop(state);
+@@ -1897,6 +1958,21 @@ impl X11Client {
+             .log_with_level(log::Level::Debug)
+     }
+
++    pub(crate) fn file_clipboard_state(&self) -> (bool, bool) {
++        let state = self.0.borrow();
++        // Querying another X client for TARGETS can block. Do that only on Paste.
++        if state.clipboard.is_owner(clipboard::ClipboardKind::Clipboard) {
++            (state.clipboard_item.as_ref().and_then(crate::linux::clipboard_files::paths_of).is_some(), true)
++        } else {
++            (true, false)
++        }
++    }
++
++    pub(crate) fn read_file_clipboard(&self, executor: &gpui::BackgroundExecutor) -> gpui::Task<Option<ClipboardItem>> {
++        let state = self.0.borrow();
++        state.clipboard.read_files(state.clipboard_item.clone(), executor)
++    }
++
+     pub(crate) fn read_from_clipboard(
+         &self,
+         preferences: &gpui::ClipboardImagePreferences,
+@@ -1981,6 +2057,12 @@ impl X11Client {
+ }
+
+ impl X11ClientState {
++    fn stop_file_drag(&mut self) {
++        if let Some(mut drag) = self.drag_source.take() {
++            drag.stop(&self.xcb_connection, &self.atoms);
++        }
++    }
++
+     fn has_xim(&self) -> bool {
+         self.ximc.is_some() && self.xim_handler.is_some()
+     }
+diff --git a/crates/gpui_platform_linux/src/linux/x11/clipboard.rs b/crates/gpui_platform_linux/src/linux/x11/clipboard.rs
+index 5ecc328..2294749 100644
+--- a/crates/gpui_platform_linux/src/linux/x11/clipboard.rs
++++ b/crates/gpui_platform_linux/src/linux/x11/clipboard.rs
+@@ -78,7 +78,9 @@ x11rb::atom_manager! {
+         TEXT_MIME_UNKNOWN: b"text/plain",
+
+         // HTML: b"text/html",
+-        // URI_LIST: b"text/uri-list",
++        URI_LIST: b"text/uri-list",
++        GNOME_FILES: b"x-special/gnome-copied-files",
++        KDE_CUT: b"application/x-kde-cutselection",
+
+         // This is just some random name for the property on our window, into which
+         // the clipboard owner writes the data we requested.
+@@ -1127,6 +1129,17 @@ impl Clipboard {
+                 format,
+             });
+         }
++        use crate::linux::clipboard_files as files;
++        if let ClipboardKind::Clipboard = selection
++            && files::paths_of(item).is_some()
++        {
++            let atoms = &self.inner.atoms;
++            for (format, mime) in [atoms.URI_LIST, atoms.GNOME_FILES, atoms.KDE_CUT].into_iter().zip(files::FILE_TYPES) {
++                if let Some(bytes) = files::bytes_for(item, mime) {
++                    data.push(ClipboardData { bytes, format });
++                }
++            }
++        }
+         let text = item.text();
+         if text.is_some() || data.is_empty() {
+             data.push(ClipboardData {
+@@ -1137,6 +1150,26 @@ impl Clipboard {
+         self.inner.write(data, selection, wait)
+     }
+
++    pub(crate) fn read_files(&self, ours: Option<ClipboardItem>, executor: &gpui::BackgroundExecutor) -> gpui::Task<Option<ClipboardItem>> {
++        let inner = self.inner.clone();
++        executor.spawn(async move {
++            let selection = ClipboardKind::Clipboard;
++            if inner.is_owner(selection).ok()? {
++                return ours;
++            }
++            let reader = XContext::new(&inner.display).ok()?;
++            let deadline = Instant::now() + LONG_TIMEOUT_DUR;
++            let targets = inner.read_single(&reader, selection, inner.atoms.TARGETS, deadline).ok()
++                .filter(|data| data.format == inner.atoms.ATOM).map(|data| Inner::parse_formats(&data.bytes));
++            [inner.atoms.URI_LIST, inner.atoms.GNOME_FILES].into_iter()
++                .filter(|atom| targets.as_ref().is_none_or(|list| list.contains(atom)))
++                .find_map(|atom| {
++                    let data = inner.read_single(&reader, selection, atom, deadline).ok()?;
++                    crate::linux::clipboard_files::item_from_list(std::str::from_utf8(&data.bytes).ok()?)
++                })
++        })
++    }
++
+     pub(crate) fn get_any(
+         &self,
+         selection: ClipboardKind,
+diff --git a/crates/gpui_platform_linux/src/linux/x11/drag_source.rs b/crates/gpui_platform_linux/src/linux/x11/drag_source.rs
+new file mode 100644
+index 0000000..11a00f3
+--- /dev/null
++++ b/crates/gpui_platform_linux/src/linux/x11/drag_source.rs
+@@ -0,0 +1,153 @@
++//! XDND source for a file drag leaving its GPUI window. The original XI2
++//! button press owns the pointer grab. Do not replace the user's CLIPBOARD.
++use super::XcbAtoms;
++use gpui::{ExternalDragPayload, ExternalPaths, FileDropEvent, Pixels, Point};
++use std::time::{Duration, Instant};
++use x11rb::{
++    connection::{Connection, RequestConnection},
++    protocol::xproto::{self as x, AtomEnum, ConnectionExt as _, EventMask, PropMode},
++    wrapper::ConnectionExt as _,
++    xcb_ffi::XCBConnection,
++};
++
++#[derive(Clone, Copy, PartialEq)]
++struct Target {
++    window: u32,
++    receiver: u32,
++    version: u32,
++}
++
++pub(super) struct Source {
++    pub(super) source: u32,
++    root: u32,
++    bytes: Vec<u8>,
++    target: Option<Target>,
++    over_source: bool,
++    accepted: bool,
++    pub(super) dropped: Option<Instant>,
++}
++
++impl Source {
++    pub(super) fn begin(conn: &XCBConnection, a: &XcbAtoms, root: u32, source: u32, payload: &ExternalDragPayload) -> Option<Self> {
++        let ExternalDragPayload::Files(files) = payload;
++        let paths = ExternalPaths(files.entries().iter().map(|(path, _)| path.clone()).collect());
++        if paths.paths().is_empty() || paths.paths().iter().any(|p| !p.is_absolute()) { return None }
++        let bytes = crate::linux::clipboard_files::uri_list(&paths).into_bytes();
++        // Never truncate a selection. The simple (non-INCR) XDND transfer must fit one request.
++        if bytes.is_empty() || bytes.len() + 64 > conn.maximum_request_bytes() { return None }
++        conn.change_property32(PropMode::REPLACE, source, a.XdndActionList, AtomEnum::ATOM, &[a.XdndActionCopy]).ok()?;
++        conn.set_selection_owner(source, a.XdndSelection, x11rb::CURRENT_TIME).ok()?;
++        if conn.get_selection_owner(a.XdndSelection).ok()?.reply().ok()?.owner != source { return None }
++        Some(Self {source, root, bytes, target: None, over_source: false, accepted: false, dropped: None})
++    }
++
++    fn send(&self, conn: &XCBConnection, t: Target, message: u32, args: [u32; 4]) {
++        let event = x::ClientMessageEvent::new(32, t.window, message, [self.source, args[0], args[1], args[2], args[3]]);
++        if let Ok(cookie) = conn.send_event(false, t.receiver, EventMask::NO_EVENT, event) {
++            cookie.ignore_error();
++        }
++    }
++
++    fn property(conn: &XCBConnection, w: u32, prop: u32) -> Option<u32> {
++        let reply = conn.get_property(false, w, prop, AtomEnum::ANY, 0, 1).ok()?.reply().ok()?;
++        reply.value32()?.next()
++    }
++
++    // Descend through WM frame windows to find the XDND client at the pointer.
++    fn at_pointer(&self, conn: &XCBConnection, a: &XcbAtoms) -> (bool, Option<Target>, u32) {
++        let mut w = self.root;
++        let mut xy = 0;
++        for _ in 0..24 {
++            let Some(p) = conn.query_pointer(w).ok().and_then(|r| r.reply().ok()) else { break };
++            if !p.same_screen || p.child == 0 { break }
++            w = p.child;
++            xy = ((p.root_x as u16 as u32) << 16) | (p.root_y as u16 as u32);
++            if w == self.source { return (true, None, xy) }
++            let receiver = Self::property(conn, w, a.XdndProxy)
++                .filter(|proxy| *proxy != 0 && Self::property(conn, *proxy, a.XdndProxy) == Some(*proxy))
++                .unwrap_or(w);
++            if let Some(version) = Self::property(conn, receiver, a.XdndAware).filter(|v| *v >= 3) {
++                return (false, Some(Target { window: w, receiver, version: version.min(5) }), xy)
++            }
++        }
++        (false, None, xy)
++    }
++
++    pub(super) fn motion(&mut self, conn: &XCBConnection, a: &XcbAtoms, time: u32, position: Point<Pixels>) -> Option<FileDropEvent> {
++        if self.dropped.is_some() { return None }
++        let (inside, target, xy) = self.at_pointer(conn, a);
++        if self.target != target {
++            self.leave(conn, a);
++            if let Some(t) = target {
++                self.send(conn, t, a.XdndEnter, [t.version << 24, a.TextUriList, 0, 0]);
++            }
++            self.target = target;
++        }
++        if let Some(t) = self.target {
++            self.send(conn, t, a.XdndPosition, [0, xy, time, a.XdndActionCopy]);
++        }
++        let _ = conn.flush();
++        if inside == self.over_source { return None }
++        self.over_source = inside;
++        Some(if inside {
++            FileDropEvent::Entered { position, paths: ExternalPaths::default() }
++        } else {
++            FileDropEvent::Exited
++        })
++    }
++
++    pub(super) fn status(&mut self, window: u32, reply: [u32; 5], a: &XcbAtoms) {
++        if window == self.source && self.target.is_some_and(|t| t.window == reply[0] || t.receiver == reply[0]) {
++            self.accepted = reply[1] & 1 != 0 && reply[4] == a.XdndActionCopy;
++        }
++    }
++
++    pub(super) fn finished(&self, w: u32, target: u32) -> bool {
++        w == self.source && self.dropped.is_some() && self.target.is_some_and(|t| t.window == target || t.receiver == target)
++    }
++
++    pub(super) fn release(&mut self, conn: &XCBConnection, a: &XcbAtoms, time: u32) -> bool {
++        if let Some(t) = self.target
++            && self.accepted && self.at_pointer(conn, a).1 == Some(t)
++        {
++            self.send(conn, t, a.XdndDrop, [0, time, 0, 0]);
++            self.dropped = Some(Instant::now());
++            let _ = conn.flush();
++            return true
++        }
++        self.stop(conn, a);
++        false
++    }
++
++    fn leave(&mut self, conn: &XCBConnection, a: &XcbAtoms) {
++        if let Some(target) = self.target.take() {
++            self.send(conn, target, a.XdndLeave, [0; 4]);
++        }
++        self.accepted = false;
++    }
++
++    pub(super) fn stop(&mut self, conn: &XCBConnection, a: &XcbAtoms) {
++        if self.dropped.is_none() { self.leave(conn, a); }
++        if conn.get_selection_owner(a.XdndSelection).ok().and_then(|r| r.reply().ok()).is_some_and(|r| r.owner == self.source) {
++            let _ = conn.set_selection_owner(x11rb::NONE, a.XdndSelection, x11rb::CURRENT_TIME);
++        }
++        let _ = conn.flush();
++    }
++
++    pub(super) fn answer(&self, conn: &XCBConnection, a: &XcbAtoms, event: x::SelectionRequestEvent) {
++        if event.owner != self.source || event.selection != a.XdndSelection { return }
++        let prop = if event.property == 0 { event.target } else { event.property };
++        let valid = self.target.is_some() && self.dropped.is_none_or(|at| at.elapsed() < Duration::from_secs(10));
++        let sent = if valid && event.target == a.TextUriList {
++            conn.change_property8(PropMode::REPLACE, event.requestor, prop, a.TextUriList, &self.bytes).is_ok()
++        } else if valid && event.target == a.TARGETS {
++            conn.change_property32(PropMode::REPLACE, event.requestor, prop, AtomEnum::ATOM, &[a.TARGETS, a.TextUriList]).is_ok()
++        } else { false };
++        let notify = x::SelectionNotifyEvent {
++            response_type: x::SELECTION_NOTIFY_EVENT, sequence: 0, time: event.time,
++            requestor: event.requestor, selection: event.selection, target: event.target, property: if sent { prop } else { 0 },
++        };
++        let _ = conn.send_event(false, event.requestor, EventMask::NO_EVENT, notify);
++        let _ = conn.flush();
++    }
++}
+diff --git a/crates/gpui_platform_linux/src/linux/x11/window.rs b/crates/gpui_platform_linux/src/linux/x11/window.rs
+index 99c911b..20698eb 100644
+--- a/crates/gpui_platform_linux/src/linux/x11/window.rs
++++ b/crates/gpui_platform_linux/src/linux/x11/window.rs
+@@ -37,6 +37,9 @@ x11rb::atom_manager! {
+     pub XcbAtoms: AtomsCookie {
+         XA_ATOM,
+         XdndAware,
++        XdndProxy,
++        XdndActionList,
++        TARGETS,
+         XdndStatus,
+         XdndEnter,
+         XdndLeave,
+@@ -336,7 +339,8 @@ pub(crate) struct X11WindowState {
+
+ impl X11WindowState {
+     fn is_transparent(&self) -> bool {
+-        self.background_appearance != WindowBackgroundAppearance::Opaque
++        self.decorations == WindowDecorations::Client
++            || self.background_appearance != WindowBackgroundAppearance::Opaque
+     }
+
+     fn update_transparency(&mut self) {
+@@ -1591,6 +1595,15 @@ impl PlatformWindow for X11Window {
+         Some(self.0.state.borrow().display.clone())
+     }
+
++    fn external_drag_start(&self) -> gpui::ExternalDragStart {
++        gpui::ExternalDragStart::OnLeavingWindow
++    }
++
++    fn start_external_drag(&self, payload: &gpui::ExternalDragPayload) -> bool {
++        let Some(client) = self.0.state.borrow().client.get_client() else { return false };
++        client.begin_file_drag(self.0.x_window, payload)
++    }
++
+     fn mouse_position(&self) -> Point<Pixels> {
+         get_reply(
+             || "X11 QueryPointer failed.",
+diff --git a/crates/gpui_platform_linux/src/linux/x11.rs b/crates/gpui_platform_linux/src/linux/x11.rs
+index f9b9727..3180992 100644
+--- a/crates/gpui_platform_linux/src/linux/x11.rs
++++ b/crates/gpui_platform_linux/src/linux/x11.rs
+@@ -1,6 +1,7 @@
+ mod client;
+ mod clipboard;
+ mod display;
++mod drag_source;
+ mod event;
+ mod window;
+ mod xim_handler;
+diff --git a/crates/gpui_platform_linux/src/linux.rs b/crates/gpui_platform_linux/src/linux.rs
+index 53fa90d..2e0da6c 100644
+--- a/crates/gpui_platform_linux/src/linux.rs
++++ b/crates/gpui_platform_linux/src/linux.rs
+@@ -1,3 +1,5 @@
++#[cfg(any(feature = "wayland", feature = "x11"))]
++mod clipboard_files;
+ mod dispatcher;
+ mod display_connection;
+ mod headless;
+diff --git a/crates/gpui_platform_macos/src/window.rs b/crates/gpui_platform_macos/src/window.rs
+index e1f75a5..9b7aaf9 100644
+--- a/crates/gpui_platform_macos/src/window.rs
++++ b/crates/gpui_platform_macos/src/window.rs
+@@ -2590,8 +2590,8 @@ impl PlatformWindow for MacWindow {
+         }
+     }
+
+-    fn can_start_external_drag(&self) -> bool {
+-        true
++    fn external_drag_start(&self) -> gpui::ExternalDragStart {
++        gpui::ExternalDragStart::OnLeavingWindow
+     }
+
+     fn start_external_drag(&self, payload: &ExternalDragPayload) -> bool {
+diff --git a/crates/gpui_platform_windows/src/window.rs b/crates/gpui_platform_windows/src/window.rs
+index 6196ab0..4cb2e8e 100644
+--- a/crates/gpui_platform_windows/src/window.rs
++++ b/crates/gpui_platform_windows/src/window.rs
+@@ -1749,8 +1749,8 @@ impl PlatformWindow for WindowsWindow {
+         });
+     }
+
+-    fn can_start_external_drag(&self) -> bool {
+-        true
++    fn external_drag_start(&self) -> gpui::ExternalDragStart {
++        gpui::ExternalDragStart::OnLeavingWindow
+     }
+
+     fn start_external_drag(&self, payload: &ExternalDragPayload) -> bool {
+diff --git a/crates/gpui_renderer_wgpu/src/shaders.wgsl b/crates/gpui_renderer_wgpu/src/shaders.wgsl
+index ed0ce3b..47ea6c1 100644
+--- a/crates/gpui_renderer_wgpu/src/shaders.wgsl
++++ b/crates/gpui_renderer_wgpu/src/shaders.wgsl
+@@ -85,6 +85,8 @@ struct GlobalParams {
+     quad_count: u32,
+     premultiplied_alpha: u32,
+     pad: u32,
++    client_bounds: vec4<f32>,
++    client_radii: vec4<f32>,
+ }
+
+ struct GammaParams {
+@@ -1010,6 +1012,33 @@ fn fs_opaque_quad(input: OpaqueQuadVarying) -> @location(0) vec4<f32> {
+     return input.color;
+ }
+
++// --- client-side window corners --- //
++
++fn client_corner_position(vertex_id: u32, corner: u32) -> vec4<f32> {
++    let unit = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
++    let radius = globals.client_radii[corner];
++    let far = vec2<bool>(corner == 1u || corner == 2u, corner >= 2u);
++    let frame = globals.client_bounds;
++    let origin = frame.xy + select(vec2<f32>(0.0), frame.zw - radius, far);
++    return to_device_position_impl(origin + unit * radius);
++}
++
++fn client_coverage(position: vec2<f32>) -> f32 {
++    let frame = Bounds(globals.client_bounds.xy, globals.client_bounds.zw);
++    let distance = quad_sdf(position, frame, vec4_to_corners(globals.client_radii));
++    return saturate(0.5 - distance);
++}
++
++@vertex
++fn vs_client_corner(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) corner: u32) -> @builtin(position) vec4<f32> {
++    return client_corner_position(vertex_id, corner);
++}
++
++@fragment
++fn fs_client_corner(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
++    return vec4<f32>(0.0, 0.0, 0.0, client_coverage(position.xy));
++}
++
+ // --- shadows --- //
+
+ struct Shadow {
+@@ -1115,6 +1144,19 @@ fn blurred_rounded_rect(center_to_point: vec2<f32>, prepared: PreparedBlurredRou
+
+ @vertex
+ fn vs_shadow(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> ShadowVarying {
++    return shadow_vertex(vertex_id, instance_id);
++}
++
++@vertex
++fn vs_client_shadow(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> ShadowVarying {
++    // One instance per layer, two triangles in each of the four corners.
++    let v = array(0u, 1u, 2u, 2u, 1u, 3u)[vertex_id % 6u];
++    var out = shadow_vertex(v, instance_id);
++    out.position = client_corner_position(v, vertex_id / 6u);
++    return out;
++}
++
++fn shadow_vertex(vertex_id: u32, instance_id: u32) -> ShadowVarying {
+     let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+     var shadow = load_shadow(instance_id);
+
+@@ -1139,6 +1181,15 @@ fn vs_shadow(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) ins
+
+ @fragment
+ fn fs_shadow(input: ShadowVarying) -> @location(0) vec4<f32> {
++    return shadow_color(input, 1.0);
++}
++
++@fragment
++fn fs_client_shadow(input: ShadowVarying) -> @location(0) vec4<f32> {
++    return shadow_color(input, 1.0 - client_coverage(input.position.xy));
++}
++
++fn shadow_color(input: ShadowVarying, coverage: f32) -> vec4<f32> {
+     var shadow: Shadow;
+     shadow.blur_radius = input.blur_radius_and_inset.x;
+     shadow.inset = u32(input.blur_radius_and_inset.y);
+@@ -1166,7 +1217,7 @@ fn fs_shadow(input: ShadowVarying) -> @location(0) vec4<f32> {
+         alpha *= saturate(0.5 - element_distance);
+     }
+
+-    return blend_color(input.color, alpha);
++    return blend_color(input.color, alpha * coverage);
+ }
+
+ // --- path tiles --- //
+diff --git a/crates/gpui_renderer_wgpu/src/wgpu_renderer.rs b/crates/gpui_renderer_wgpu/src/wgpu_renderer.rs
+index 0e4b570..eefba1a 100644
+--- a/crates/gpui_renderer_wgpu/src/wgpu_renderer.rs
++++ b/crates/gpui_renderer_wgpu/src/wgpu_renderer.rs
+@@ -68,6 +68,8 @@ struct GlobalParams {
+     quad_count: u32,
+     premultiplied_alpha: u32,
+     pad: u32,
++    client_bounds: [f32; 4],
++    client_radii: [f32; 4],
+ }
+
+ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+@@ -123,6 +125,8 @@ pub struct WgpuSurfaceConfig {
+ }
+
+ struct WgpuPipelines {
++    client_corners: wgpu::RenderPipeline,
++    client_shadows: wgpu::RenderPipeline,
+     quads: wgpu::RenderPipeline,
+     opaque_quads: wgpu::RenderPipeline,
+     shadows: wgpu::RenderPipeline,
+@@ -163,6 +167,7 @@ struct InstanceAllocation {
+ struct InstanceBindings {
+     quads: InstanceBinding,
+     shadows: InstanceBinding,
++    client_shadows: Option<InstanceBinding>,
+     path_tiles: PathTileBinding,
+     underlines: InstanceBinding,
+     monochrome_sprites: InstanceBinding,
+@@ -225,8 +230,8 @@ struct WgpuRendererCore {
+     transient_attachments: bool,
+     adapter_info: wgpu::AdapterInfo,
+     depth_texture: Option<DepthTexture>,
+-    /// Read by the headless renderer to create its render target.
+-    #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
++    /// Read to create the targets that are read back.
++    #[cfg(not(target_family = "wasm"))]
+     target_format: wgpu::TextureFormat,
+     max_texture_size: u32,
+ }
+@@ -891,6 +896,47 @@ impl WgpuRendererCore {
+             })
+         };
+
++        // A destination-in mask scales previously painted content. On a
++        // straight-alpha surface only the destination alpha needs scaling.
++        let coverage = wgpu::BlendComponent {
++            src_factor: wgpu::BlendFactor::Zero,
++            dst_factor: wgpu::BlendFactor::SrcAlpha,
++            operation: wgpu::BlendOperation::Add,
++        };
++        let client_corners = create_pipeline(
++            "client_corners",
++            "vs_client_corner",
++            "fs_client_corner",
++            &layouts.globals,
++            &layouts.instances,
++            None,
++            wgpu::PrimitiveTopology::TriangleStrip,
++            &[Some(wgpu::ColorTargetState {
++                format: surface_format,
++                blend: Some(wgpu::BlendState { color: coverage, alpha: coverage }),
++                write_mask: if premultiplied_alpha {
++                    wgpu::ColorWrites::ALL
++                } else {
++                    wgpu::ColorWrites::ALPHA
++                },
++            })],
++            false,
++            &shader_module,
++        );
++
++        let client_shadows = create_pipeline(
++            "client_shadows",
++            "vs_client_shadow",
++            "fs_client_shadow",
++            &layouts.globals,
++            &layouts.instances,
++            None,
++            wgpu::PrimitiveTopology::TriangleList,
++            &[Some(color_target.clone())],
++            false,
++            &shader_module,
++        );
++
+         let quads = create_pipeline(
+             "quads",
+             "vs_quad",
+@@ -1034,6 +1080,8 @@ impl WgpuRendererCore {
+         );
+
+         WgpuPipelines {
++            client_corners,
++            client_shadows,
+             quads,
+             opaque_quads,
+             shadows,
+@@ -1225,6 +1273,44 @@ impl WgpuRenderer {
+         }
+         true
+     }
++
++    /// Draws `scene` over a transparent background into an image of its own, with premultiplied
++    /// alpha, and leaves the surface alone. Waits for the GPU, so it is for small pictures made
++    /// once in a while (a drag's icon), not for frames.
++    #[cfg(not(target_family = "wasm"))]
++    pub fn render_to_image(
++        &mut self,
++        scene: &Scene,
++        size: Size<DevicePixels>,
++    ) -> anyhow::Result<gpui::BgraImage> {
++        anyhow::ensure!(!self.device_lost(), "the GPU device was lost");
++        let RendererState::Ready { core, .. } = &mut self.state else {
++            anyhow::bail!("the renderer has no surface");
++        };
++        anyhow::ensure!(
++            size.width.0 > 0
++                && size.height.0 > 0
++                && size.width.0 as u32 <= core.max_texture_size
++                && size.height.0 as u32 <= core.max_texture_size,
++            "invalid image size: {size:?}"
++        );
++        anyhow::ensure!(
++            matches!(
++                core.target_format,
++                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
++            ),
++            "the format {:?} is not read back",
++            core.target_format
++        );
++        let texture = core.create_readable_target(size);
++        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
++        // The window's depth texture is put back, or its next frame would have to make another.
++        let depth_texture = core.depth_texture.take();
++        let rendered = core.render_frame(scene, &view, size, wgpu::Color::TRANSPARENT, None);
++        core.depth_texture = depth_texture;
++        rendered?;
++        core.read_texture(&texture, RENDER_TO_IMAGE_TIMEOUT)
++    }
+ }
+
+ impl WgpuRendererCore {
+@@ -1352,7 +1438,7 @@ impl WgpuRendererCore {
+             transient_attachments: context.supports_transient_attachments(),
+             adapter_info: context.adapter.get_info(),
+             depth_texture: None,
+-            #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
++            #[cfg(not(target_family = "wasm"))]
+             target_format,
+             max_texture_size,
+         }
+@@ -1454,6 +1540,14 @@ impl WgpuRendererCore {
+             quad_count: scene.quads.len() as u32,
+             premultiplied_alpha: self.resources().pipelines.premultiplied_alpha as u32,
+             pad: 0,
++            client_bounds: scene.client_frame.as_ref().map_or([0.; 4], |frame| {
++                let b = frame.bounds;
++                [b.origin.x.0, b.origin.y.0, b.size.width.0, b.size.height.0]
++            }),
++            client_radii: scene.client_frame.as_ref().map_or([0.; 4], |frame| {
++                let r = frame.radii;
++                [r.top_left.0, r.top_right.0, r.bottom_right.0, r.bottom_left.0]
++            }),
+         };
+         self.resources().queue.write_buffer(
+             &self.resources().globals_buffer,
+@@ -1612,6 +1706,25 @@ impl WgpuRendererCore {
+                     PrimitiveBatch::NativeViews(_) => {}
+                 }
+             }
++            if let Some(frame) = &scene.client_frame {
++                // Touch just the four small corner squares, without an
++                // intermediate texture or a full-window copy.
++                pass.set_viewport(0., 0., viewport_width, viewport_height, 1., 1.);
++                self.draw_instances(
++                    &instance_bindings.quads,
++                    &self.resources().pipelines.client_corners,
++                    0..4,
++                    &mut pass,
++                );
++                // Continue the margin shadows across the exposed arcs,
++                // without tinting the translucent interior.
++                if let Some(layers) = &instance_bindings.client_shadows {
++                    pass.set_pipeline(&self.resources().pipelines.client_shadows);
++                    pass.set_bind_group(1, &layers.bind_group, &[]);
++                    let first = layers.first_instance;
++                    pass.draw(0..24, first..first + frame.shadows.len() as u32);
++                }
++            }
+             if let Some(queries) = queries {
+                 queries.pass_ending(&mut pass);
+             }
+@@ -1675,6 +1788,13 @@ impl WgpuRendererCore {
+                 instance_offset,
+                 &scene.shadows,
+             )?,
++            client_shadows: scene.client_frame.as_ref()
++                .filter(|frame| !frame.shadows.is_empty())
++                .map(|frame| self.write_instance_binding(
++                    "client_shadow_bind_group",
++                    instance_offset,
++                    &frame.shadows,
++                )).transpose()?,
+             path_tiles: self.write_path_tiles(scene, instance_offset)?,
+             underlines: self.write_instance_binding(
+                 "underlines_bind_group",
+@@ -2314,6 +2434,140 @@ impl WgpuRenderer {
+     }
+ }
+
++/// How long [`WgpuRenderer::render_to_image`] may hold up the thread it is called on.
++#[cfg(not(target_family = "wasm"))]
++const RENDER_TO_IMAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
++
++#[cfg(not(target_family = "wasm"))]
++impl WgpuRendererCore {
++    /// A texture in the renderer's own format that can be drawn into and read back.
++    fn create_readable_target(&self, size: Size<DevicePixels>) -> wgpu::Texture {
++        self.resources
++            .device
++            .create_texture(&wgpu::TextureDescriptor {
++                label: Some("readable_target"),
++                size: wgpu::Extent3d {
++                    width: size.width.0 as u32,
++                    height: size.height.0 as u32,
++                    depth_or_array_layers: 1,
++                },
++                mip_level_count: 1,
++                sample_count: 1,
++                dimension: wgpu::TextureDimension::D2,
++                format: self.target_format,
++                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
++                view_formats: &[],
++                texture_binding_view_dimension: None,
++            })
++    }
++
++    /// Copies a texture of [`Self::create_readable_target`] back to the CPU. Dimensions come from
++    /// the texture itself, so the copy can never disagree with what was rendered.
++    fn read_texture(
++        &self,
++        texture: &wgpu::Texture,
++        timeout: std::time::Duration,
++    ) -> anyhow::Result<gpui::BgraImage> {
++        let width = texture.width();
++        let height = texture.height();
++        let bytes_per_row = width
++            .checked_mul(4)
++            .ok_or_else(|| anyhow::anyhow!("render target row size overflowed"))?;
++        let padded_bytes_per_row = bytes_per_row
++            .checked_next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
++            .ok_or_else(|| anyhow::anyhow!("padded row size overflowed"))?;
++        let buffer_size = u64::from(padded_bytes_per_row)
++            .checked_mul(u64::from(height))
++            .ok_or_else(|| anyhow::anyhow!("Readback buffer size overflowed"))?;
++        anyhow::ensure!(
++            buffer_size <= self.resources.device.limits().max_buffer_size,
++            "Readback buffer size {buffer_size} exceeds maximum buffer size {}",
++            self.resources.device.limits().max_buffer_size
++        );
++        let readback_buffer = self
++            .resources
++            .device
++            .create_buffer(&wgpu::BufferDescriptor {
++                label: Some("readback_buffer"),
++                size: buffer_size,
++                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
++                mapped_at_creation: false,
++            });
++        let mut encoder =
++            self.resources
++                .device
++                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
++                    label: Some("readback_encoder"),
++                });
++        encoder.copy_texture_to_buffer(
++            wgpu::TexelCopyTextureInfo {
++                texture,
++                mip_level: 0,
++                origin: wgpu::Origin3d::ZERO,
++                aspect: wgpu::TextureAspect::All,
++            },
++            wgpu::TexelCopyBufferInfo {
++                buffer: &readback_buffer,
++                layout: wgpu::TexelCopyBufferLayout {
++                    offset: 0,
++                    bytes_per_row: Some(padded_bytes_per_row),
++                    rows_per_image: Some(height),
++                },
++            },
++            wgpu::Extent3d {
++                width,
++                height,
++                depth_or_array_layers: 1,
++            },
++        );
++        let submission = self
++            .resources
++            .queue
++            .submit(std::iter::once(encoder.finish()))
++            .context("readback submission did not start")?;
++        let (sender, receiver) = std::sync::mpsc::channel();
++        readback_buffer
++            .slice(..)
++            .map_async(wgpu::MapMode::Read, move |result| {
++                if sender.send(result).is_err() {
++                    log::error!("Readback receiver was dropped before mapping completed");
++                }
++            });
++        self.resources
++            .device
++            .poll(wgpu::PollType::Wait {
++                submission_index: Some(submission),
++                timeout: Some(timeout),
++            })
++            .map_err(|error| anyhow::anyhow!("Failed to wait for rendering: {error}"))?;
++        receiver
++            .recv_timeout(timeout)
++            .map_err(|error| anyhow::anyhow!("Failed to receive mapping result: {error}"))?
++            .map_err(|error| anyhow::anyhow!("Failed to map readback buffer: {error}"))?;
++
++        let mapped_data = readback_buffer.slice(..).get_mapped_range()?;
++        let pixel_capacity = usize::try_from(u64::from(bytes_per_row) * u64::from(height))
++            .map_err(|_| anyhow::anyhow!("image size exceeds addressable memory"))?;
++        let mut pixels = Vec::with_capacity(pixel_capacity);
++        for row in mapped_data
++            .chunks_exact(padded_bytes_per_row as usize)
++            .take(height as usize)
++        {
++            pixels.extend_from_slice(&row[..bytes_per_row as usize]);
++        }
++        drop(mapped_data);
++        readback_buffer.unmap();
++
++        if self.target_format == wgpu::TextureFormat::Rgba8Unorm {
++            for pixel in pixels.chunks_exact_mut(4) {
++                pixel.swap(0, 2);
++            }
++        }
++
++        gpui::BgraImage::from_bgra(width, height, pixels)
++    }
++}
++
+ #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
+ struct HeadlessRenderTarget {
+     texture: wgpu::Texture,
+@@ -2599,25 +2853,7 @@ impl WgpuHeadlessRenderer {
+             return Ok(());
+         }
+
+-        let texture = self
+-            .core
+-            .resources
+-            .device
+-            .create_texture(&wgpu::TextureDescriptor {
+-                label: Some("headless_render_target"),
+-                size: wgpu::Extent3d {
+-                    width: size.width.0 as u32,
+-                    height: size.height.0 as u32,
+-                    depth_or_array_layers: 1,
+-                },
+-                mip_level_count: 1,
+-                sample_count: 1,
+-                dimension: wgpu::TextureDimension::D2,
+-                format: self.core.target_format,
+-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+-                view_formats: &[],
+-                texture_binding_view_dimension: None,
+-            });
++        let texture = self.core.create_readable_target(size);
+         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+         self.render_target = Some(HeadlessRenderTarget { texture, view });
+         Ok(())
+@@ -2681,115 +2917,17 @@ impl WgpuHeadlessRenderer {
+         Ok(())
+     }
+
+-    /// Copies the current render target back to the CPU. Dimensions come from the
+-    /// target texture itself, so the copy can never disagree with what was rendered.
++    /// Copies the current render target back to the CPU.
+     fn read_image(&mut self) -> anyhow::Result<gpui::BgraImage> {
+         let target = self
+             .render_target
+             .as_ref()
+             .ok_or_else(|| anyhow::anyhow!("Headless render target was not created"))?;
+-        let width = target.texture.width();
+-        let height = target.texture.height();
+-        let bytes_per_row = width
+-            .checked_mul(4)
+-            .ok_or_else(|| anyhow::anyhow!("Headless render target row size overflowed"))?;
+-        let padded_bytes_per_row = bytes_per_row
+-            .checked_next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+-            .ok_or_else(|| anyhow::anyhow!("Headless padded row size overflowed"))?;
+-        let buffer_size = u64::from(padded_bytes_per_row)
+-            .checked_mul(u64::from(height))
+-            .ok_or_else(|| anyhow::anyhow!("Headless readback buffer size overflowed"))?;
+-        anyhow::ensure!(
+-            buffer_size <= self.core.resources.device.limits().max_buffer_size,
+-            "Headless readback buffer size {buffer_size} exceeds maximum buffer size {}",
+-            self.core.resources.device.limits().max_buffer_size
+-        );
+-        let readback_buffer = self
++        let image = self
+             .core
+-            .resources
+-            .device
+-            .create_buffer(&wgpu::BufferDescriptor {
+-                label: Some("headless_readback_buffer"),
+-                size: buffer_size,
+-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+-                mapped_at_creation: false,
+-            });
+-        let mut encoder =
+-            self.core
+-                .resources
+-                .device
+-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+-                    label: Some("headless_readback_encoder"),
+-                });
+-        encoder.copy_texture_to_buffer(
+-            wgpu::TexelCopyTextureInfo {
+-                texture: &target.texture,
+-                mip_level: 0,
+-                origin: wgpu::Origin3d::ZERO,
+-                aspect: wgpu::TextureAspect::All,
+-            },
+-            wgpu::TexelCopyBufferInfo {
+-                buffer: &readback_buffer,
+-                layout: wgpu::TexelCopyBufferLayout {
+-                    offset: 0,
+-                    bytes_per_row: Some(padded_bytes_per_row),
+-                    rows_per_image: Some(height),
+-                },
+-            },
+-            wgpu::Extent3d {
+-                width,
+-                height,
+-                depth_or_array_layers: 1,
+-            },
+-        );
+-        let submission = self
+-            .core
+-            .resources
+-            .queue
+-            .submit(std::iter::once(encoder.finish()))
+-            .context("headless readback submission did not start")?;
+-        let (sender, receiver) = std::sync::mpsc::channel();
+-        readback_buffer
+-            .slice(..)
+-            .map_async(wgpu::MapMode::Read, move |result| {
+-                if sender.send(result).is_err() {
+-                    log::error!("Headless readback receiver was dropped before mapping completed");
+-                }
+-            });
+-        self.core
+-            .resources
+-            .device
+-            .poll(wgpu::PollType::Wait {
+-                submission_index: Some(submission),
+-                timeout: Some(std::time::Duration::from_secs(30)),
+-            })
+-            .map_err(|error| anyhow::anyhow!("Failed to wait for headless rendering: {error}"))?;
+-        receiver
+-            .recv_timeout(std::time::Duration::from_secs(30))
+-            .map_err(|error| anyhow::anyhow!("Failed to receive headless mapping result: {error}"))?
+-            .map_err(|error| anyhow::anyhow!("Failed to map headless readback buffer: {error}"))?;
++            .read_texture(&target.texture, std::time::Duration::from_secs(30));
+         self.check_gpu_errors()?;
+-
+-        let mapped_data = readback_buffer.slice(..).get_mapped_range()?;
+-        let pixel_capacity = usize::try_from(u64::from(bytes_per_row) * u64::from(height))
+-            .map_err(|_| anyhow::anyhow!("Headless image size exceeds addressable memory"))?;
+-        let mut pixels = Vec::with_capacity(pixel_capacity);
+-        for row in mapped_data
+-            .chunks_exact(padded_bytes_per_row as usize)
+-            .take(height as usize)
+-        {
+-            pixels.extend_from_slice(&row[..bytes_per_row as usize]);
+-        }
+-        drop(mapped_data);
+-        readback_buffer.unmap();
+-
+-        if self.core.target_format == wgpu::TextureFormat::Rgba8Unorm {
+-            for pixel in pixels.chunks_exact_mut(4) {
+-                pixel.swap(0, 2);
+-            }
+-        }
+-
+-        gpui::BgraImage::from_bgra(width, height, pixels)
++        image
+     }
+ }
+
+diff --git a/release_notes/added/app-start-drag.md b/release_notes/added/app-start-drag.md
+new file mode 100644
+index 0000000..7febf06
+--- /dev/null
++++ b/release_notes/added/app-start-drag.md
+@@ -0,0 +1,3 @@
++gpui: Add `App::start_drag` to start a drag from code, as an element's `on_drag`
++does at the drag threshold, with an optional payload offered to the platform when
++it takes the drag.
+diff --git a/release_notes/added/linux-clipboard-files.md b/release_notes/added/linux-clipboard-files.md
+new file mode 100644
+index 0000000..c41cfa1
+--- /dev/null
++++ b/release_notes/added/linux-clipboard-files.md
+@@ -0,0 +1 @@
++gpui_platform_linux: Files on the clipboard (`ClipboardEntry::ExternalPaths`) are offered to other programs as `text/uri-list` and `x-special/gnome-copied-files` on Wayland and X11, and files copied in another program are read back as `ExternalPaths`, as on macOS.
+diff --git a/release_notes/added/wayland-external-drag-icon.md b/release_notes/added/wayland-external-drag-icon.md
+new file mode 100644
+index 0000000..fd98762
+--- /dev/null
++++ b/release_notes/added/wayland-external-drag-icon.md
+@@ -0,0 +1,6 @@
++gpui_platform_linux: On Wayland, a drag offered to other applications shows its
++view over them, as the compositor's drag icon. Custom platforms can ask for the
++same picture with `PlatformWindow::needs_external_drag_icon` and receive it in
++`PlatformWindow::set_external_drag_icon`.
++A drag's view can ask `App::is_drag_outside_its_window` to draw itself differently
++there.
+diff --git a/release_notes/breaking/external-drag-start.md b/release_notes/breaking/external-drag-start.md
+new file mode 100644
+index 0000000..979406e
+--- /dev/null
++++ b/release_notes/breaking/external-drag-start.md
+@@ -0,0 +1,5 @@
++gpui: `PlatformWindow::can_start_external_drag` is replaced by
++`PlatformWindow::external_drag_start`, which returns `ExternalDragStart`: a
++platform says whether it takes a drag never, when the pointer leaves the
++window, or as soon as the drag starts. Custom platforms that returned `true`
++return `ExternalDragStart::OnLeavingWindow`.
+diff --git a/release_notes/fixed/click-before-drag-ended.md b/release_notes/fixed/click-before-drag-ended.md
+new file mode 100644
+index 0000000..ea96435
+--- /dev/null
++++ b/release_notes/fixed/click-before-drag-ended.md
+@@ -0,0 +1,2 @@
++gpui: A click made before another application has finished with a dropped drag no longer
++drops the same files in the window they came from.
+diff --git a/release_notes/fixed/linux-client-corners.md b/release_notes/fixed/linux-client-corners.md
+new file mode 100644
+index 0000000..0f0d2ba
+--- /dev/null
++++ b/release_notes/fixed/linux-client-corners.md
+@@ -0,0 +1 @@
++gpui: Linux windows with client-side decorations clip their content to the corner radii supplied by the application, including when a control paints over a corner. On KWin the background blur follows the same outline.
+diff --git a/release_notes/fixed/wayland-drag-starts-at-once.md b/release_notes/fixed/wayland-drag-starts-at-once.md
+new file mode 100644
+index 0000000..98d0c40
+--- /dev/null
++++ b/release_notes/fixed/wayland-drag-starts-at-once.md
+@@ -0,0 +1,10 @@
++gpui_platform_linux: On Wayland, a drag that carries files is handed to the
++compositor as soon as it starts, not when the pointer leaves the window. A key
++binding that switched the workspace before the pointer left (the compositor
++then took the press's hold away) left the drag inside the window: it could not
++reach the application on the other workspace, and the next click dropped the
++files there. Over its own window the drag is restored as before, at once
++rather than after a round trip through a pipe, where the pointer was when the
++compositor took it (Hyprland reports that first position as the middle of the
++window). A release that comes before the compositor took the drag drops it in
++the window.
+diff --git a/release_notes/fixed/wayland-keys-released-elsewhere.md b/release_notes/fixed/wayland-keys-released-elsewhere.md
+new file mode 100644
+index 0000000..c6588d2
+--- /dev/null
++++ b/release_notes/fixed/wayland-keys-released-elsewhere.md
+@@ -0,0 +1,2 @@
++gpui_platform_linux: On Wayland, keys held when the keyboard leaves an app are no longer
++seen as held after they are let go in another program.
+diff --git a/release_notes/fixed/wayland-own-drag-control-key.md b/release_notes/fixed/wayland-own-drag-control-key.md
+new file mode 100644
+index 0000000..dcbb6ab
+--- /dev/null
++++ b/release_notes/fixed/wayland-own-drag-control-key.md
+@@ -0,0 +1,3 @@
++gpui_platform_linux: On Wayland, holding Control during an app's own file drag is
++reported to its windows on compositors that keep the keyboard during a drag, such as
++GNOME's, so a drop inside the app can copy instead of moving.

@@ -566,9 +566,8 @@ pub mod clipboard {
         Text(String),
     }
 
-    // The files copied or cut are kept in this process, so Copy, Cut and Paste work between rustyfiles' own folders, tabs and
-    // windows. They are not on the desktop's clipboard yet: rf-gpui's Linux clipboard holds text and pictures only (no
-    // text/uri-list), so another program does not see them, nor do they see its files.
+    // Private cut state for rf-app. linux_clipboard publishes the native file list and
+    // checks that the desktop selection is still ours before reusing this state.
     static FILES: std::sync::Mutex<Option<(Vec<PathBuf>, Transfer)>> = std::sync::Mutex::new(None);
     static SEQUENCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 

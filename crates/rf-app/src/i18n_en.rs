@@ -1,6 +1,9 @@
 //! English translations: (Turkish source string, English). Generated table; keep keys unique.
 
 pub const EN: &[(&str, &str)] = &[
+    ("Buzlu cam", "Frosted glass"),
+    ("Cam saydamlığı", "Glass transparency"),
+    ("Saydamlığı artırmak için sağa kaydırın. Bulanıklığı masaüstü yönetir.", "Move right for more transparency. The desktop controls the blur."),
     ("Win+. ile rustyfiles emoji panelini aç", "Open the rustyfiles emoji panel with Win+."),
     ("rustyfiles çalışırken Dosya Gezgini ile birlikte de kullanabilirsiniz. Pano geçmişini açmaz.", "Works while rustyfiles is running, including alongside File Explorer. Does not turn on clipboard history."),
     ("Yüzler ve duygular", "Smileys & emotion"),

@@ -138,7 +138,8 @@ impl SettingsExt for Settings {
             Some(p) => p == RendererPref::Cpu,
             None => self.renderer == RendererPref::Cpu,
         };
-        set_glass_cpu_renderer(cpu);
+        // The Linux compositor supplies blur even when the app uses software rendering.
+        set_glass_cpu_renderer(cpu && !cfg!(target_os = "linux"));
     }
 
     fn apply_text_size(&self) {

@@ -647,6 +647,13 @@ impl FolderView {
             crate::archive_view::copy_items(cx, paths);
             return;
         }
+        #[cfg(target_os = "linux")]
+        {
+            crate::linux_clipboard::publish(cx, &paths, kind);
+            cx.notify();
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
         // a cut is drawn faded until it is pasted or the clipboard changes (issue 201); a copy ends an earlier cut's marks
         crate::cut_marks::cutting((kind == Transfer::Move).then_some(paths.as_slice()));
         cx.notify();
@@ -658,6 +665,7 @@ impl FolderView {
                 log::warn!("clipboard: {e:#}");
             }
         });
+        }
     }
 
     /// Ctrl+Shift+C: plain paths, one per line (Ctrl+Alt+C: with quotes, see `copy_path_with`).
@@ -968,7 +976,11 @@ impl FolderView {
     fn paste_now(&mut self, dir: PathBuf, origin: AnyWindowHandle, cx: &mut Context<Self>) {
         // GetClipboardData can block on a slow source app (delayed rendering).
         let (tx, rx) = oneshot::channel();
+        #[cfg(target_os = "linux")]
+        crate::linux_clipboard::request(cx, tx);
+        #[cfg(not(target_os = "linux"))]
         let server = rf_win::ftp::is_remote(&dir);
+        #[cfg(not(target_os = "linux"))]
         rf_win::sta::run_clipboard(move |owner| {
             let private = if server { None } else { cloud_paste() };
             let _ = tx.send(private.or_else(|| rf_win::clipboard::get_files(owner).map_err(|e| log::warn!("paste: {e:#}")).ok().flatten()));
@@ -1089,6 +1101,10 @@ impl FolderView {
                         let cut = paths.clone();
                         crate::status_center::transfer_paste(cx, origin, kind, paths, dir, move |arrived, cx| {
                             if !arrived.is_empty() {
+                                #[cfg(target_os = "linux")]
+                                if kind == Transfer::Move {
+                                    crate::linux_clipboard::clear_cut(cx, Some(&cut));
+                                }
                                 crate::cut_marks::pasted(kind, &cut);
                             }
                             select(arrived, cx)
@@ -1765,7 +1781,7 @@ impl FolderView {
                 item(MENU_REFRESH, t!("Yenile\tCtrl+R")),
                 item(MENU_NEW_FOLDER, t!("Yeni klasör\tCtrl+Shift+N")),
                 item(MENU_NEW_TEXT, t!("Yeni metin belgesi")),
-                ExtraItem { id: MENU_PASTE, label: t!("Yapıştır\tCtrl+V").into(), enabled: cloud_clipboard() || rf_win::clipboard::can_paste() },
+                ExtraItem { id: MENU_PASTE, label: t!("Yapıştır\tCtrl+V").into(), enabled: cloud_clipboard() || can_paste(cx) },
                 item(MENU_TERMINAL, crate::ctx_menu::terminal_labels().0),
                 item(MENU_TERMINAL_ADMIN, crate::ctx_menu::terminal_labels().1),
                 item(MENU_COPY_PATH, t!("Yolu kopyala")),
@@ -2821,6 +2837,21 @@ pub(crate) fn make_shortcuts(paths: &[std::path::PathBuf], dir: &std::path::Path
 /// the drag's cursor already says (`gpui_platform_windows::dnd_hint`), when the drag's source allows links (`allowed`, `dnd_hint` bits).
 pub(crate) fn drop_makes_links(ctrl: bool, shift: bool, alt: bool, allowed: u32) -> bool {
     (alt || (ctrl && shift)) && allowed & gpui_platform_windows::dnd_hint::LINK != 0
+}
+
+pub(crate) fn can_paste(_cx: &App) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        // An external X11 owner may have files. Don't ask for TARGETS during a redraw.
+        if std::env::var_os("WAYLAND_DISPLAY").is_none() { return true }
+        let (files, ours) = _cx.file_clipboard_state();
+        if crate::cut_marks::any() && !(ours && files) {
+            crate::cut_marks::cutting(None);
+        }
+        files || (ours && crate::linux_clipboard::extracting())
+    }
+    #[cfg(not(target_os = "linux"))]
+    rf_win::clipboard::can_paste()
 }
 
 /// Copy or move for files dropped from another program (or another of our processes): [`rf_win::dnd::default_transfer`], but a

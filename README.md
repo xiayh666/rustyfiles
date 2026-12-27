@@ -1,3 +1,5 @@
+> **KDE Plasma build** · This branch includes Linux file transfers, frosted surfaces and window controls in the tab strip. Run `./tools/kde/build.sh` from this checkout to build with the matching GPUI patch. See `tools/kde/README.md` for prerequisites and offline builds.
+
 <p align="center">
   <b>English</b> ·
   <a href="README.zh-CN.md">简体中文</a> ·

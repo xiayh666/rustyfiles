@@ -1,7 +1,7 @@
 //! Linux compositors can leave the frame and resizing to the application.
 
 use gpui::{
-    Bounds, ContentMask, CursorStyle, Div, Edges, Hsla, InteractiveElement, MouseButton,
+    Bounds, ContentMask, Corners, CursorStyle, Div, Edges, Hsla, InteractiveElement, MouseButton,
     ParentElement, Pixels, ResizeEdge, Styled, Tiling, Window, canvas, div, point, px,
 };
 use crate::tokens::{BORDER, frame::{INSET, RESIZE, shadow}};
@@ -54,15 +54,41 @@ fn strips(outer: Bounds<Pixels>, inner: Bounds<Pixels>) -> [Bounds<Pixels>; 4] {
     ]
 }
 
-pub(super) fn client(surface: Div, tiled: Tiling, border: Hsla, window: &mut Window) -> Div {
+const WORKSPACE_OUTLINE: Pixels = px(3.);
+const WORKSPACE_RADIUS: Pixels = px(20.);
+
+fn workspace_corners(tiled: Tiling) -> Corners<Pixels> {
+    let radius = |fixed| if fixed { px(0.) } else { WORKSPACE_RADIUS };
+    Corners {
+        top_left: radius(tiled.top || tiled.left),
+        top_right: radius(tiled.top || tiled.right),
+        bottom_right: radius(tiled.bottom || tiled.right),
+        bottom_left: radius(tiled.bottom || tiled.left),
+    }
+}
+
+pub(super) fn workspace_edges(tiled: Tiling) -> Edges<Pixels> {
+    margins(tiled, INSET + WORKSPACE_OUTLINE)
+}
+
+pub(super) fn client(surface: Div, tiled: Tiling, border: Hsla, workspace: bool, window: &mut Window) -> Div {
     // The compositor needs the normal inset even while maximized to restore
     // the right outer size. Only the visible margins disappear when tiled.
     if window.client_inset() != Some(INSET) { window.set_client_inset(INSET); }
+    let corners = if workspace { workspace_corners(tiled) } else { Corners::default() };
+    #[cfg(target_os = "linux")]
+    if workspace {
+        // Clear the clip before the early return on maximize.
+        window.set_client_corner_radii(corners);
+    }
     let gap = margins(tiled, INSET);
-    let line = margins(tiled, BORDER);
+    let line = margins(tiled, if workspace { WORKSPACE_OUTLINE } else { BORDER });
+    let border = if workspace {
+        gpui::rgb(if window.is_window_active() { 0x8A6BD3 } else { 0x9095A9 }).into()
+    } else { border };
     let surface = surface.absolute().top(gap.top).bottom(gap.bottom).left(gap.left).right(gap.right)
         .border_t(line.top).border_b(line.bottom).border_l(line.left).border_r(line.right)
-        .border_color(border).overflow_hidden();
+        .border_color(if workspace { gpui::transparent_black() } else { border }).overflow_hidden();
     let root = div().size_full().child(surface);
     if tiled == Tiling::tiled() { return root; }
 
@@ -74,12 +100,26 @@ pub(super) fn client(surface: Div, tiled: Tiling, border: Hsla, window: &mut Win
             (cursor(edge), window.insert_hitbox(rect, Default::default()))
         })))
     }, move |outer, hits, window, _| {
+        let mut layers = shadow(window.is_window_active());
         if !tiled.is_tiled() {
-            let layers = shadow(window.is_window_active());
+            if workspace && window.is_window_active() {
+                let mut violet: Hsla = gpui::rgb(0x632C94).into();
+                violet.a = 0.22;
+                layers[0] = gpui::BoxShadow::new(px(0.), px(3.), violet).blur_radius(px(13.)).spread_radius(px(-1.));
+            }
             for bounds in strips(outer, frame) {
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                    window.paint_drop_shadows(frame, Default::default(), &layers);
+                    window.paint_drop_shadows(frame, corners, &layers);
                 });
+            }
+        }
+        // The tab strip, hovered close button and status bar are rectangular.
+        // Paint the stroke last so their fills cannot cover its inner curve.
+        if workspace {
+            window.paint_quad(gpui::outline(frame, border, Default::default())
+                .corner_radii(corners).border_widths(line));
+            if corners != Corners::default() {
+                window.paint_client_corners(frame, corners, if tiled.is_tiled() { &[] } else { &layers });
             }
         }
         if let Some(hits) = hits {
@@ -120,6 +160,21 @@ mod tests {
         assert_eq!(hit(298., 100.), Some(ResizeEdge::Right));
         assert_eq!(hit(300., 10.), None);
         assert!(handles(rect, Tiling::tiled()).into_iter().all(|zone| zone.is_none()));
+    }
+
+    #[test]
+    fn only_corners_between_two_free_edges_are_round() {
+        for mask in 0..16 {
+            let tiled = Tiling {
+                left: mask & 1 != 0, top: mask & 2 != 0,
+                right: mask & 4 != 0, bottom: mask & 8 != 0,
+            };
+            let corners = workspace_corners(tiled);
+            for (sides, radius) in [(3, corners.top_left), (6, corners.top_right),
+                                    (12, corners.bottom_right), (9, corners.bottom_left)] {
+                assert_eq!(radius, if mask & sides == 0 { px(20.) } else { px(0.) });
+            }
+        }
     }
 
     #[test]

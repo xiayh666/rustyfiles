@@ -37,7 +37,19 @@ fn is_tab(key: &Keystroke) -> bool {
     key.key == "tab" && !m.control && !m.alt && !m.platform && !m.function
 }
 
-struct Root(AnyView);
+struct Root(AnyView, bool);
+
+/// Layout in the workspace excludes the transparent resize margin and its outline.
+/// The compositor already excludes these margins on maximized and tiled edges.
+pub fn workspace_size(window: &Window) -> gpui::Size<gpui::Pixels> {
+    let size = window.viewport_size();
+    #[cfg(target_os = "linux")]
+    if let gpui::Decorations::Client { tiling } = window.window_decorations() {
+        let edges = frame::workspace_edges(tiling);
+        return gpui::size(size.width - edges.left - edges.right, size.height - edges.top - edges.bottom);
+    }
+    size
+}
 
 /// Callers use the window and view before returning to the event loop.
 /// The synchronous builder can hand the view back on the stack.
@@ -46,11 +58,12 @@ pub fn open<V: Render>(
     cx: &mut App,
     build: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
 ) -> gpui::Result<(AnyWindowHandle, Entity<V>)> {
+    let integrated = matches!(options.window_decorations, Some(gpui::WindowDecorations::Client));
     let mut content = None;
     let handle = cx.open_window_sync(options, |window, cx| {
         let view = build(window, cx);
         content = Some(view.clone());
-        cx.new(|_| Root(view.into()))
+        cx.new(|_| Root(view.into(), integrated))
     })?;
     Ok((handle.into(), content.expect("a successfully opened window has content")))
 }
@@ -73,7 +86,7 @@ impl Render for Root {
         #[cfg(any(target_os = "linux", test))]
         if let gpui::Decorations::Client { tiling } = _window.window_decorations() {
             // The outer edge has no window fill under its translucent stroke.
-            return frame::client(surface, tiling, theme.card.blend(theme.border), _window);
+            return frame::client(surface, tiling, theme.card.blend(theme.border), self.1, _window);
         }
         surface.relative().size_full()
     }

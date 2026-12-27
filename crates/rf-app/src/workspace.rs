@@ -2539,6 +2539,23 @@ pub(crate) fn tab_terminal_dir(loc: &Location) -> Option<PathBuf> {
 }
 
 impl Workspace {
+    fn prepare_main_close(ws: &WeakEntity<Self>, window: &mut Window, cx: &mut App) {
+        note_close_asked();
+        mark_closing(crate::look::window::hwnd_of(window));
+        // The window goes off the screen FIRST, before the saves below: what follows a closing window can take a while
+        // (when it was the last one, the quit waits for the search index to come to rest (`save_and_quit`, up to 2 s, on this
+        // thread on purpose), and the window is only destroyed after that), so the window stood there for a second or two
+        // after the click, longer the longer it had been open, because the index then has more to write (issue 3699, since
+        // 1.3.0; the cause was pointed out in pull request 3892). Measured with a quit made to wait 1.5 s: the window was
+        // gone after 1510 ms without this and after 6 ms with it. Hiding does not disturb the save: placement is read
+        // through the window handle, not from what is on screen.
+        Self::hide_window(window);
+        if let Some(ws) = ws.upgrade() {
+            timed_close_step("saving the session and the settings", || ws.update(cx, |w, cx| w.save_session(window, cx)));
+        }
+        timed_close_step("releasing the preview host", || Self::release_preview_host(window));
+    }
+
     pub(crate) fn new(
         start: WindowStart,
         ipc: Option<futures::channel::mpsc::UnboundedReceiver<String>>,
@@ -2804,7 +2821,8 @@ impl Workspace {
             if window.is_window_active() {
                 rf_win::dnd::sweep_drag_images();
             }
-            if crate::settings::windows_file_explorer_theme() {
+            if cfg!(target_os = "linux") || crate::settings::windows_file_explorer_theme() {
+                window.refresh();
                 cx.notify();
             }
         })
@@ -2822,20 +2840,7 @@ impl Workspace {
         .detach();
         let ws = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
-            note_close_asked();
-            mark_closing(crate::look::window::hwnd_of(window));
-            // The window goes off the screen FIRST, before the saves below: what follows a closing window can take a while
-            // (when it was the last one, the quit waits for the search index to come to rest (`save_and_quit`, up to 2 s, on this
-            // thread on purpose), and the window is only destroyed after that), so the window stood there for a second or two
-            // after the click, longer the longer it had been open, because the index then has more to write (issue 3699, since
-            // 1.3.0; the cause was pointed out in pull request 3892). Measured with a quit made to wait 1.5 s: the window was
-            // gone after 1510 ms without this and after 6 ms with it. Hiding does not disturb the save: placement is read
-            // through the window handle, not from what is on screen.
-            Self::hide_window(window);
-            if let Some(ws) = ws.upgrade() {
-                timed_close_step("saving the session and the settings", || ws.update(cx, |w, cx| w.save_session(window, cx)));
-            }
-            timed_close_step("releasing the preview host", || Self::release_preview_host(window));
+            Self::prepare_main_close(&ws, window, cx);
             true
         });
         let prefs = cx.global::<crate::settings::Settings>().clone();
@@ -5932,9 +5937,14 @@ impl Workspace {
                         this.move_tab(d.ix, i, window, cx)
                     }))
                     .when_some(tab_dir, |d, dir| {
-                        d.drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg))
+                        let d = d
+                            .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg))
                             .on_drag_move::<ExternalPaths>(crate::folder_view::drop_effect_over(dir.clone()))
-                            .on_drop(move |paths: &ExternalPaths, _, cx| drop_files(paths, dir.clone(), cx))
+                            .on_drop({
+                                let dir = dir.clone();
+                                move |paths: &ExternalPaths, window, cx| drop_files(paths, dir.clone(), window, cx)
+                            });
+                        crate::folder_view::internal_dir_drop(d, dir, drop_bg, accent)
                     });
             let item: AnyElement = match anim {
                 // grows from a compact width to its full size, contents fading in
@@ -6129,7 +6139,7 @@ impl Workspace {
             (Some(tabs), Some(plus))
         };
 
-        p.title_bar(
+        let bar = p.title_bar(
             theme::titlebar_h(),
             h_flex()
                     .h_full()
@@ -6173,7 +6183,19 @@ impl Workspace {
                             this.move_tab(d.ix, last, window, cx)
                         }))
                     }),
-        )
+        );
+        #[cfg(target_os = "linux")]
+        if self.picker.is_none() {
+            let ws = cx.entity().downgrade();
+            return rf_ui::title_bar::TitleBar {
+                workspace_close: Some(std::rc::Rc::new(move |window, cx| {
+                    Self::prepare_main_close(&ws, window, cx);
+                    window.remove_window();
+                })),
+                ..bar
+            };
+        }
+        bar
     }
 
     /// How wide the column of tabs stood in this window's last frame (issue 1790), or `None` when its tabs are on the strip at the
@@ -6519,9 +6541,14 @@ impl Workspace {
                 this.move_tab(d.ix, i, window, cx)
             }))
             .when_some(tab_dir, |d, dir| {
-                d.drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg))
+                let d = d
+                    .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg))
                     .on_drag_move::<ExternalPaths>(crate::folder_view::drop_effect_over(dir.clone()))
-                    .on_drop(move |paths: &ExternalPaths, _, cx| drop_files(paths, dir.clone(), cx))
+                    .on_drop({
+                        let dir = dir.clone();
+                        move |paths: &ExternalPaths, window, cx| drop_files(paths, dir.clone(), window, cx)
+                    });
+                crate::folder_view::internal_dir_drop(d, dir, drop_bg, accent)
             })
             .into_any_element()
     }
@@ -6992,8 +7019,11 @@ impl Workspace {
             use crate::fluent_menu::Quick;
             let clip = |kind: rf_win::fileops::Transfer| {
                 let p = path.clone();
-                move |_: &mut Window, _: &mut App| {
+                move |_: &mut Window, _cx: &mut App| {
                     let p = p.clone();
+                    #[cfg(target_os = "linux")]
+                    crate::linux_clipboard::publish(_cx, &[p], kind);
+                    #[cfg(not(target_os = "linux"))]
                     rf_win::sta::run(move |owner| {
                         if let Err(e) = rf_win::clipboard::set_files(owner, &[p], kind) {
                             log::warn!("clipboard: {e:#}");
@@ -7004,7 +7034,7 @@ impl Workspace {
             let mut quick = vec![
                 Quick::new(L::Scissors, t!("Kes  (Ctrl+X)"), !root, clip(rf_win::fileops::Transfer::Move)),
                 Quick::new(L::Copy, t!("Kopyala  (Ctrl+C)"), true, clip(rf_win::fileops::Transfer::Copy)),
-                Quick::new(L::ClipboardPaste, t!("Yapıştır  (Ctrl+V)"), rf_win::clipboard::can_paste(), with(|ws, p, w, cx| {
+                Quick::new(L::ClipboardPaste, t!("Yapıştır  (Ctrl+V)"), crate::ops::can_paste(cx), with(|ws, p, w, cx| {
                     ws.active_tab().clone().update(cx, |v, cx| v.paste_to(p, w, cx))
                 })),
                 Quick::new(L::TextCursorInput, t!("Yeniden adlandır  (F2)"), !root, with(|ws, p, w, cx| ws.rename_place(p, w, cx))),
@@ -7725,7 +7755,7 @@ impl Workspace {
         let paste_ok = if cloud {
             crate::ops::cloud_clipboard() || rf_win::clipboard::has_files()
         } else {
-            in_folder && crate::ops::cloud_clipboard() || (in_folder || in_shell) && rf_win::clipboard::can_paste()
+            in_folder && crate::ops::cloud_clipboard() || (in_folder || in_shell) && crate::ops::can_paste(cx)
         };
         // (Settings > Appearance > Toolbar buttons: the pictures' size, issue 248)
         let icon_px = px(crate::toolbar_layout::icon_px(cx.global::<crate::settings::Settings>().toolbar_icon_size));
@@ -8422,7 +8452,11 @@ impl Workspace {
                                     crate::spring_load::hover(slot, &spring_dir, ev, ev.bounds.contains(&ev.event.position), window, cx, &open);
                                 })
                             })
-                            .on_drop(move |paths: &ExternalPaths, _, cx| drop_files(paths, dir.clone(), cx))
+                            .on_drop({
+                                let dir = dir.clone();
+                                move |paths: &ExternalPaths, window, cx| drop_files(paths, dir.clone(), window, cx)
+                            })
+                            .map(|d| crate::folder_view::internal_dir_drop(d, dir, drop_bg, accent))
                     })
                     // a folder of the path is a place like the sidebar's: the middle button opens it in a tab of its own and the
                     // right one shows the same menu (issue 331)
@@ -8978,9 +9012,10 @@ impl Workspace {
                     .when(pin_row, |d| {
                         d.on_drag_move::<ExternalPaths>(cx.listener(move |this, ev: &DragMoveEvent<ExternalPaths>, _, cx| this.pin_insert_over(&row, ev, cx)))
                     })
-                    .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| match this.pin_insert.take() {
+                    .map(|d| crate::folder_view::internal_dir_drop(d, dir.clone(), drop_bg, drop_border))
+                    .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| match this.pin_insert.take() {
                         Some((at, after)) if at == dir => this.pin_dropped_at(paths, &at, after, cx),
-                        _ => drop_files(paths, dir.clone(), cx),
+                        _ => drop_files(paths, dir.clone(), window, cx),
                     }))
             })
             .when_some(insert_here, |d, after| {
@@ -10914,13 +10949,21 @@ fn crumb_width(text_width: f32) -> f32 {
     text_width + 30.
 }
 
-pub(crate) fn drop_files(paths: &ExternalPaths, dest: PathBuf, cx: &mut App) {
-    drop_files_then(paths, dest, cx, |_| {});
+pub(crate) fn drop_files(paths: &ExternalPaths, dest: PathBuf, window: &Window, cx: &mut App) {
+    drop_files_then(paths, dest, window, cx, |_| {});
 }
 
 /// [`drop_files`], then `after` once the transfer is over (a phone's folder is read again: nothing watches it).
-pub(crate) fn drop_files_then(paths: &ExternalPaths, dest: PathBuf, cx: &mut App, after: impl FnOnce(&mut App) + 'static) {
-    let sources: Vec<PathBuf> = paths.paths().to_vec();
+pub(crate) fn drop_files_then(paths: &ExternalPaths, dest: PathBuf, window: &Window, cx: &mut App, after: impl FnOnce(&mut App) + 'static) {
+    drop_paths_then(paths.paths().to_vec(), dest, window, cx, after, false);
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn drop_paths(sources: Vec<PathBuf>, dest: PathBuf, window: &Window, cx: &mut App) {
+    drop_paths_then(sources, dest, window, cx, |_| {}, true);
+}
+
+fn drop_paths_then(sources: Vec<PathBuf>, dest: PathBuf, window: &Window, cx: &mut App, after: impl FnOnce(&mut App) + 'static, _internal: bool) {
     if sources.is_empty() {
         return;
     }
@@ -10948,12 +10991,25 @@ pub(crate) fn drop_files_then(paths: &ExternalPaths, dest: PathBuf, cx: &mut App
         return;
     }
     #[cfg(windows)]
-    let (ctrl, shift, alt) = unsafe {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
-        (GetAsyncKeyState(VK_CONTROL.0 as i32) < 0, GetAsyncKeyState(VK_SHIFT.0 as i32) < 0, GetAsyncKeyState(VK_MENU.0 as i32) < 0)
+    let (ctrl, shift, alt) = {
+        let _ = window;
+        unsafe {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
+            (GetAsyncKeyState(VK_CONTROL.0 as i32) < 0, GetAsyncKeyState(VK_SHIFT.0 as i32) < 0, GetAsyncKeyState(VK_MENU.0 as i32) < 0)
+        }
     };
     #[cfg(not(windows))]
-    let (ctrl, shift, alt) = (false, false, false);
+    let (ctrl, shift, alt) = {
+        // Window tracks live keyboard modifiers via ModifiersChanged even when FileDrop synthesizes default modifiers (#5326).
+        let m = window.modifiers();
+        // GPUI accepts external URI drops as Copy. Only a drag that we started
+        // ourselves may move files, regardless of the source filesystem.
+        if cfg!(target_os = "linux") {
+            if _internal { (m.control, m.shift && !m.control, false) } else { (true, false, false) }
+        } else {
+            (m.control, m.shift, m.alt)
+        }
+    };
     drop_with_keys(sources, dest, ctrl, shift, alt, after, cx);
 }
 
@@ -11740,6 +11796,10 @@ impl Render for Workspace {
         // black must not let anything through)
         let black = crate::settings::theme_override() == crate::settings::ThemePref::Black;
         let backdrop = if picker_matte || black { BackdropPref::Solid } else { backdrop };
+        // Both Linux materials ask GPUI for the compositor blur. Glass uses a
+        // separately adjustable wash and never enters the DirectComposition path.
+        #[cfg(target_os = "linux")]
+        let backdrop = if backdrop != BackdropPref::Solid && theme::linux_frosted() { BackdropPref::Acrylic } else { BackdropPref::Solid };
         if self.applied_backdrop != Some(backdrop) {
             let first_backdrop = self.applied_backdrop.is_none();
             let was_glass = self.applied_backdrop == Some(BackdropPref::Glass);
@@ -11787,7 +11847,9 @@ impl Render for Workspace {
         let mut backdrop_layers: Vec<AnyElement> = Vec::new();
         if let Some(c) = tint {
             let mut h: Hsla = rgb(c).into();
-            h.a = if p.dark { 0.22 } else { 0.16 };
+            h.a = if cfg!(target_os = "linux") && backdrop == BackdropPref::Acrylic {
+                if p.dark { 0.07 } else { 0.045 }
+            } else if p.dark { 0.22 } else { 0.16 };
             backdrop_layers.push(div().absolute().inset_0().bg(h).into_any_element());
         }
         if let Some(path) = bg_image {
@@ -11812,7 +11874,8 @@ impl Render for Workspace {
                 }
             }
         }
-        self.viewport_w = f32::from(window.viewport_size().width);
+        let viewport = if self.picker.is_none() { rf_ui::root::workspace_size(window) } else { window.viewport_size() };
+        self.viewport_w = f32::from(viewport.width);
         // (the tab strip's selected tab and "+" button are lenses over glass; they claim them while the strip is built)
         let glass_on = self.glass_shown && self.glass_hwnd != 0;
         self.tab_lens = glass_on;
@@ -11876,7 +11939,7 @@ impl Render for Workspace {
         let left_inset = if !windows_theme && !compact && !show_sidebar { 8. } else { 0. };
         let content_side_used = side_used + left_inset + vtab_w;
         // (the height and the split's shape matter only to the bottom position: the right one reads nothing else)
-        let (viewport_h, preview_stacked) = if preview_bottom { (f32::from(window.viewport_size().height), self.preview_stacked(cx)) } else { (0., false) };
+        let (viewport_h, preview_stacked) = if preview_bottom { (f32::from(viewport.height), self.preview_stacked(cx)) } else { (0., false) };
         let room_for_preview = self.preview_room(preview_bottom, preview_stacked, content_side_used, viewport_h);
         // Lenses (the selection pills of the sidebar and of the settings list) exist only while this window shows glass. The sidebar's
         // selected row claims its lens while it is built; a frame without a claim (no selected row, hidden sidebar, the rail) takes it
@@ -11987,7 +12050,7 @@ impl Render for Workspace {
         });
         let glass_peek = glass_on && peek.is_some();
         // (the status bar is the content panel's: the window less the sidebar when it is shown, and the panel's margin)
-        let strip_bar_w = (surface == crate::transfer_view::Surface::Strip).then(|| (f32::from(window.viewport_size().width) - content_side_used - 10.0).max(0.0));
+        let strip_bar_w = (surface == crate::transfer_view::Surface::Strip).then(|| (f32::from(viewport.width) - content_side_used - 10.0).max(0.0));
         let cards = (surface == crate::transfer_view::Surface::Card)
             .then(|| crate::transfer_view::cards(&self.ops, &p, if show_statusbar { 44.0 } else { 12.0 }, handle, cx))
             .flatten();
@@ -12465,9 +12528,16 @@ impl Render for Workspace {
         let mut menu = crate::fluent_menu::current(window, cx);
         let workspace = v_flex()
             .id("workspace")
+            // (heard before the drop targets in it: where the pointer is over none, the dragged file's label names no action, #5326)
+            .map(crate::folder_view::file_drag_clears_hint)
             // Release at the workspace level so navigation, redraws and focus changes
             // between the filter and list do not lose the press state.
             .capture_key_up(cx.listener(|this, ev: &KeyUpEvent, _, _| this.parent_backspace.release(&ev.keystroke)))
+            .on_modifiers_changed(|_, window, cx| {
+                if cfg!(target_os = "linux") && cx.has_active_drag() {
+                    window.refresh();
+                }
+            })
             // (and on any click in the window: issue 80)
             .capture_any_mouse_down(|_, _, _| rf_win::dnd::sweep_drag_images())
             // The mouse side buttons step through the history from anywhere in the window. They were heard only on the file
@@ -12491,7 +12561,7 @@ impl Render for Workspace {
             .text_color(p.text)
             // Windows 10 draws no top edge on a window without a title bar (Windows 11 does): the line is drawn here, as Windows
             // Terminal does (issue 990: "a line is missing from the top of the window"), but not on a maximized window, which has none
-            .when(rf_win::osver::build() < 22000 && !window.is_maximized(), |d| d.border_t_1().border_color(p.border))
+            .when(cfg!(windows) && rf_win::osver::build() < 22000 && !window.is_maximized(), |d| d.border_t_1().border_color(p.border))
             // the pointer coming over the window gives its glass back the full rate (and thaws it): one event on entering, none while
             // it moves
             .on_hover(cx.listener(|this, over: &bool, _, _| {

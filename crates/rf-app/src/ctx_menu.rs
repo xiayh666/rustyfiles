@@ -459,8 +459,8 @@ impl FolderView {
         self.prepared_menu = Some(PreparedMenu { key: items, at: std::time::Instant::now(), job });
     }
 
-    fn quick_clipboard(&self, me: &Me, with_items: bool) -> Vec<Quick> {
-        let paste_ok = crate::ops::cloud_clipboard() || rf_win::clipboard::can_paste();
+    fn quick_clipboard(&self, me: &Me, with_items: bool, cx: &App) -> Vec<Quick> {
+        let paste_ok = crate::ops::cloud_clipboard() || crate::ops::can_paste(cx);
         if !with_items {
             return vec![
                 Quick::new(L::ClipboardPaste, t!("Yapıştır  (Ctrl+V)"), paste_ok, act(me, |v, w, cx| v.paste(w, cx))).key('p'),
@@ -605,7 +605,7 @@ impl FolderView {
                 click: None,
             });
         }
-        if explorer_theme && (crate::ops::cloud_clipboard() || rf_win::clipboard::can_paste()) {
+        if explorer_theme && (crate::ops::cloud_clipboard() || crate::ops::can_paste(cx)) {
             v.push(
                 Item::action(
                     t!("Yapıştır"),
@@ -980,7 +980,7 @@ impl FolderView {
         if explorer_theme && mp.properties {
             v.push(Item::action(t!("Özellikler"), icon(L::Wrench), act(me, |v, _, cx| v.properties(cx))).hint(crate::keymap_editor::menu_keys("Alt+Enter", cx)));
         }
-        let mut quick = self.quick_clipboard(me, true);
+        let mut quick = self.quick_clipboard(me, true, cx);
         if explorer_theme {
             quick.retain(|q| !matches!(q.icon, L::ClipboardPaste | L::Wrench));
         }
@@ -1116,7 +1116,7 @@ impl FolderView {
         v.push(Item::Separator);
         v.push(Item::Sub { hint: None, mnemonic: None, label: t!("Diğer seçenekleri göster").into(), icon: icon(L::Ellipsis), items: Sub::Pending { key: "more", fallback: None }, click: None });
         own_access_keys(&mut v);
-        Menu { quick: self.quick_clipboard(me, false), items: v }
+        Menu { quick: self.quick_clipboard(me, false, cx), items: v }
     }
 
     /// F2 from the menu: bulk rename for several items, inline for one.

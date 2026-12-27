@@ -942,7 +942,12 @@ pub fn copy_items(cx: &mut gpui::App, paths: Vec<PathBuf>) {
     if paths.is_empty() {
         return;
     }
+    #[cfg(target_os = "linux")]
+    let ready = crate::linux_clipboard::begin_extraction(cx);
     let (tx, rx) = std::sync::mpsc::channel();
+    #[cfg(target_os = "linux")]
+    let _ = tx.send(rf_win::clipboard::sequence());
+    #[cfg(not(target_os = "linux"))]
     rf_win::sta::run(move |owner| {
         if let Err(e) = rf_win::clipboard::clear(owner) {
             log::warn!("clipboard: {e:#}");
@@ -963,11 +968,16 @@ pub fn copy_items(cx: &mut gpui::App, paths: Vec<PathBuf>) {
             // the user copied something else in the meantime: keep that
             return Ok(true);
         }
-        let (tx, rx) = std::sync::mpsc::channel();
-        rf_win::sta::run_clipboard(move |owner| {
-            let _ = tx.send(rf_win::clipboard::set_files(owner, &real, rf_win::fileops::Transfer::Copy));
-        });
-        rx.recv().map_err(|_| anyhow::anyhow!("pano"))??;
+        #[cfg(target_os = "linux")]
+        let _ = ready.send(real);
+        #[cfg(not(target_os = "linux"))]
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            rf_win::sta::run_clipboard(move |owner| {
+                let _ = tx.send(rf_win::clipboard::set_files(owner, &real, rf_win::fileops::Transfer::Copy));
+            });
+            rx.recv().map_err(|_| anyhow::anyhow!("pano"))??;
+        }
         Ok(true)
     });
 }

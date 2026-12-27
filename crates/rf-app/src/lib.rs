@@ -8,6 +8,8 @@ pub(crate) use rf_i18n::t;
 #[path = "shell/desktop/typeahead.rs"]
 pub mod desktop_typeahead;
 #[cfg(target_os = "linux")]
+mod linux_clipboard;
+#[cfg(target_os = "linux")]
 mod linux_stubs;
 #[cfg(target_os = "linux")]
 mod xwayland;
@@ -683,6 +685,15 @@ fn open_main_window_handle(
         window_bounds: Some(bounds),
         display_id,
         window_min_size: Some(size(px(MAIN_WINDOW_MIN_SIZE.0), px(MAIN_WINDOW_MIN_SIZE.1))),
+        #[cfg(target_os = "linux")]
+        window_decorations: Some(gpui::WindowDecorations::Client),
+        #[cfg(target_os = "linux")]
+        window_background: if theme::linux_frosted() {
+            WindowBackgroundAppearance::Blurred
+        } else {
+            WindowBackgroundAppearance::Opaque
+        },
+        #[cfg(not(target_os = "linux"))]
         window_background: crate::theme::window_material(WindowBackgroundAppearance::MicaBackdrop),
         #[cfg(target_os = "linux")]
         app_id: Some(installer::window_app_id().into()),

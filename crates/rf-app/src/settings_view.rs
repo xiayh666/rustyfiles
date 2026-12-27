@@ -3144,6 +3144,13 @@ fn accent_card(p: &Palette, s: &Settings) -> AnyElement {
 
 /// "HyperGlass (GPU only)": the product name, and that it is drawn by the graphics card only.
 fn glass_choice_label() -> String {
+    #[cfg(target_os = "linux")]
+    return match rf_i18n::active().code() {
+        "zh-Hans" => "磨砂玻璃",
+        "zh-Hant" => "霧面玻璃",
+        _ => t!("Buzlu cam"),
+    }.to_owned();
+    #[cfg(not(target_os = "linux"))]
     format!("HyperGlass ({})", t!("yalnızca GPU"))
 }
 
@@ -3176,6 +3183,9 @@ fn backdrop_card(p: &Palette, s: &Settings) -> AnyElement {
         }
         s.backdrop = v
     });
+    if cfg!(target_os = "linux") {
+        return card(p, L::Layers, t!("Arka plan malzemesi"), None, control);
+    }
     let mut notes: Vec<String> = Vec::new();
     if s.backdrop == BackdropPref::Glass {
         match crate::settings::glass_gpu_block() {
@@ -3476,6 +3486,30 @@ pub(crate) fn slider_for(spec: SliderSpec, p: &Palette, value: u8, focus: FocusH
                 }
             }
         });
+    // FolderView's selection bindings are dispatched before raw key events.
+    // Handle those actions on the focused slider, leaving file navigation alone.
+    #[cfg(target_os = "linux")]
+    let root = if id == Hg::Surface as usize {
+        use crate::actions::*;
+        let mut element = root;
+        for (action, key, shift) in [
+            (&SelectFirst as &dyn Action, "home", false), (&SelectLast, "end", false),
+            (&SelectLeft, "left", false), (&SelectRight, "right", false),
+            (&SelectPrev, "up", false), (&SelectNext, "down", false),
+            (&PageUp, "pageup", false), (&PageDown, "pagedown", false),
+            (&ExtendLeft, "left", true), (&ExtendRight, "right", true),
+            (&ExtendPrev, "up", true), (&ExtendNext, "down", true),
+        ] {
+            let (apply, get, big) = (spec.apply.clone(), spec.get.clone(), spec.big);
+            element = element.on_boxed_action(action, move |_, _, cx| {
+                if let Some(value) = slider_key_in(get(cx), key, shift, max, big) {
+                    apply(value, cx);
+                    cx.stop_propagation();
+                }
+            });
+        }
+        element
+    } else { root };
     let release = spec.release.clone();
     if !liquid && release.is_none() {
         return root.into_any_element();
@@ -3563,6 +3597,19 @@ pub(crate) fn hg_focus(cx: &mut App, i: usize) -> FocusHandle {
 /// The HyperGlass card: five sliders for the look of the glass, each with its value, and a button back to the shipped look. Shown
 /// under the backdrop card while the backdrop is Glass.
 fn hyperglass_card(p: &Palette, s: &Settings, cx: &mut App) -> AnyElement {
+    if cfg!(target_os = "linux") {
+        let (title, desc) = match rf_i18n::active().code() {
+            "zh-Hans" => ("磨砂透明度", "向右调更通透。背景模糊强度由桌面控制，文件区会保留一层底色。"),
+            "zh-Hant" => ("霧面透明度", "向右調更透明。背景模糊強度由桌面控制，檔案區會保留一層底色。"),
+            _ => (t!("Cam saydamlığı"), t!("Saydamlığı artırmak için sağa kaydırın. Bulanıklığı masaüstü yönetir.")),
+        };
+        let id = Hg::Surface as usize;
+        let value = Hg::Surface.get(s);
+        let control = h_flex().gap_3().items_center()
+            .child(slider(Hg::Surface, p, value, hg_focus(cx, id), slider_dragged(cx, id)))
+            .child(div().w(px(32.)).flex_shrink_0().text_right().text_sm().text_color(p.text_secondary).child(value.to_string()));
+        return card(p, L::Sparkles, title, Some(desc), control.into_any_element());
+    }
     let reset = button("hg-reset", p, t!("Varsayılana dön"), |_, cx| settings::update(cx, |s| s.reset_hyperglass()));
     let mut rows: Vec<AnyElement> = Vec::new();
     if !cx.has_active_drag() {

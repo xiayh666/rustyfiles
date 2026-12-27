@@ -37,8 +37,12 @@ pub enum Surface {
     Overlay,
 }
 
+pub type WorkspaceClose = std::rc::Rc<dyn Fn(&mut Window, &mut App)>;
+
 #[derive(IntoElement)]
 pub struct TitleBar {
+    /// Only the main tab strip owns the frame. Its close must save the session.
+    pub workspace_close: Option<WorkspaceClose>,
     pub surface: Surface,
     pub labels: Labels,
     pub height: Pixels,
@@ -89,14 +93,33 @@ impl Surface {
         if fullscreen && matches!(self, Self::Window { .. }) { start + space::MD.to_pixels(rem) } else { start }
     }
 
-    fn button(self, button: WindowButton, labels: Labels, maximized: bool, side: Pixels) -> Stateful<Div> {
+    fn button(self, button: WindowButton, labels: Labels, maximized: bool, side: Pixels,
+        close: Option<WorkspaceClose>, focused: bool) -> Stateful<Div> {
         let (area, icon, name) = labels.control(button, maximized);
         let control = h_flex().id(button.id()).role(Role::Button)
             .aria_label(SharedString::new_static(name))
             .w(caption::BUTTON).h_full().flex_shrink_0().justify_center()
             .window_control_area(area);
         let icon = Icon::new(icon).size(side);
-        let control = if button == WindowButton::Close {
+        let control = if close.is_some() {
+            let dark = matches!(self, Self::Window { text, .. } if text.l > 0.5);
+            let (idle, muted, hover, hover_ink, pressed, pressed_ink) = match button {
+                WindowButton::Minimize => (0x46445B, 0x7D7E91, 0xE0DBF3, 0x4D397B, 0xCABEEA, 0x372359),
+                WindowButton::Maximize => (0x51426F, 0x7D7E91, 0xD6C8FA, 0x472682, 0x8563CF, 0xFFFFFF),
+                WindowButton::Close => (0x8A445B, 0x976D7A, 0xD63C55, 0xFFFFFF, 0xAE2942, 0xFFFFFF),
+            };
+            let ink = match (dark, focused, button) {
+                (true, true, WindowButton::Close) => 0xFFB8C7,
+                (true, true, _) => 0xF0EAFE,
+                (true, false, _) => 0xC2BBCF,
+                (false, true, _) => idle,
+                (false, false, _) => muted,
+            };
+            control.w(gpui::px(46.)).text_color(rgb(ink))
+                .hover(move |s| s.bg(rgb(hover)).text_color(rgb(hover_ink)))
+                .active(move |s| s.bg(rgb(pressed)).text_color(rgb(pressed_ink)))
+                .child(icon)
+        } else if button == WindowButton::Close {
             use std::sync::LazyLock;
             static CLOSE: LazyLock<(Hsla, Hsla)> = LazyLock::new(|| {
                 (rgb(colors::CLOSE_HOVER).into(), rgb(colors::CLOSE_PRESSED).into())
@@ -123,7 +146,10 @@ impl Surface {
                 match button {
                     WindowButton::Minimize => window.minimize_window(),
                     WindowButton::Maximize => window.zoom_window(),
-                    WindowButton::Close => window.remove_window(),
+                    WindowButton::Close => match &close {
+                        Some(save_and_close) => save_and_close(window, cx),
+                        None => window.remove_window(),
+                    },
                 }
             });
         control
@@ -137,18 +163,22 @@ impl RenderOnce for TitleBar {
             Surface::Window { background, text, .. } => (background, text, caption::ICON.to_pixels(rem)),
             Surface::Overlay => (caption::OVERLAY, gpui::white(), caption::OVERLAY_ICON),
         };
-        let layout = layout(window, cx);
+        let integrated = self.workspace_close.is_some();
+        let focused = window.is_window_active();
+        let layout = layout(window, cx).map(|layout| if integrated { STANDARD } else { layout });
+        let side = if integrated { gpui::px(17.) } else { side };
         let mut controls = window.window_controls();
         controls.minimize &= window.is_minimizable();
         controls.maximize &= window.is_resizable();
         let maximized = window.is_maximized();
         let buttons = |group| {
-            visible(group, controls).map(move |b| self.surface.button(b, self.labels, maximized, side))
+            let close = self.workspace_close.clone();
+            visible(group, controls).map(move |b| self.surface.button(b, self.labels, maximized, side, close.clone(), focused))
         };
         // GPUI mirrors the entire row, including the inset and the button order.
         let mut bar = h_flex().id("title-bar").w_full().flex_shrink_0().h(self.height)
             .bg(background).text_color(text);
-        if matches!(self.surface, Surface::Window { .. }) {
+        if !integrated && matches!(self.surface, Surface::Window { .. }) {
             // The tabs sit against the bottom stroke, even over a clear material.
             bar = bar.border_b(BORDER).border_color(transparent_black());
         }

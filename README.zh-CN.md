@@ -1,3 +1,5 @@
+> **KDE Plasma 分支** · 支持 Linux 文件拖放和剪贴板、半透明磨砂背景，以及合并到标签栏的窗口按钮。请在本分支根目录运行 `./tools/kde/build.sh`，脚本会应用配套的 GPUI 补丁。依赖与离线构建说明见 `tools/kde/README.md`。
+
 <p align="center">
   <a href="README.md">English</a> ·
   <b>简体中文</b> ·

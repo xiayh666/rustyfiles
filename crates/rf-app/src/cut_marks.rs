@@ -98,14 +98,18 @@ fn forget(paths: &[PathBuf]) {
 /// thread. Reading the clipboard inside the job also covers a cut whose write is still queued ahead of it on the same
 /// thread, and one changed in between.
 fn empty_if_cut(paths: Vec<PathBuf>) {
-    rf_win::sta::run_clipboard(move |owner| {
+    let clear = move |owner| {
         let clip = rf_win::clipboard::get_files(owner).map_err(|e| log::warn!("clipboard: {e:#}")).ok().flatten();
         if clip.is_some_and(|(clip, kind)| is_our_cut(&clip, kind, &paths))
             && let Err(e) = rf_win::clipboard::clear(owner)
         {
             log::warn!("clipboard: {e:#}");
         }
-    });
+    };
+    #[cfg(target_os = "linux")]
+    clear(0);
+    #[cfg(not(target_os = "linux"))]
+    rf_win::sta::run_clipboard(clear);
 }
 
 /// Whether the clipboard still holds exactly the cut `paths` to be moved, and not a copy or another program's files.

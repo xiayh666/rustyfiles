@@ -328,20 +328,25 @@ impl Palette {
         // (Hyprland, KWin) shows through it instead, so the window's own tint carries the material: nearly opaque for Mica, clearer
         // for Mica Alt and Acrylic, clearest for Glass
         #[cfg(target_os = "linux")]
-        if !crate::settings::solid_backdrop() {
+        if linux_frosted() {
             use crate::settings::BackdropPref;
-            let a = match crate::settings::backdrop_kind() {
-                BackdropPref::Mica => 0.84,
-                BackdropPref::MicaAlt => 0.74,
-                BackdropPref::Acrylic => 0.62,
-                BackdropPref::Glass => 0.45,
-                BackdropPref::Solid => 1.0,
-            };
+            let glass = crate::settings::backdrop_kind() == BackdropPref::Glass || crate::glass::forced();
             // the grey takes a little of the desktop's accent (the pywal / KDE / GNOME colour), as Windows' Mica takes a little of the
             // wallpaper: a new theme changes the window's colour too, not only its folders and buttons
             let (grey, share) = if p.dark { (0x202020, 0.14) } else { (0xF3F3F3, 0.08) };
             let base = system_accent().map_or(grey, |acc| mix_rgb(grey, acc.base(), share));
-            p.window_bg = Hsla { a, ..hex(base) };
+            p.window_bg = hexa(base, 0.62);
+            if glass {
+                (p.window_bg.a, p.content_bg.a) = frost_alpha(p.dark, window.is_window_active(), crate::settings::hg_surface());
+                p.titlebar_bg.a = 0.;
+                p.sidebar_bg.a = 0.;
+                p.tab_active = if p.dark { hexa(0xD3C4FF, 0.15) } else { hexa(0xFFFFFF, 0.68) };
+                p.text_secondary.a = if p.dark { 0.84 } else { 0.76 };
+                p.address_bg = hexa(if p.dark { 0x211D2C } else { 0xFCFAFF }, 0.08);
+                p.toolbar_bg = p.address_bg;
+            }
+        } else {
+            p.window_bg = solid_window_bg(&p, black_popups());
         }
         // the user's theme folder: its colours over these (issues 93 and 94)
         crate::themes::apply(&mut p);
@@ -392,6 +397,25 @@ impl Palette {
     pub fn menu_hover_ink(&self) -> Hsla {
         self.menu_hover_text.unwrap_or(self.text)
     }
+}
+
+/// Use the compositor's native blur on Linux. Do not start a capture engine.
+#[cfg(target_os = "linux")]
+pub fn linux_frosted() -> bool {
+    use crate::settings::{BackdropPref, backdrop_kind};
+    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*DISABLED.get_or_init(|| std::env::var_os("RUSTYFILES_NO_BACKDROP").is_some())
+        && !black_popups()
+        && (crate::glass::forced() || matches!(backdrop_kind(), BackdropPref::Glass | BackdropPref::Acrylic))
+}
+
+/// Keep the list a little more opaque than the chrome over a busy wallpaper.
+#[cfg(target_os = "linux")]
+fn frost_alpha(dark: bool, active: bool, strength: u8) -> (f32, f32) {
+    let amount = f32::from(strength.min(100)) / 100.;
+    let transmission = if dark { 0.36 } else { 0.44 };
+    let focus = if active { 1. } else { 0.84 };
+    (1. - transmission * focus * amount, if dark { 0.42 } else { 0.46 })
 }
 
 /// The plain window ground of the "Solid" material: Windows 11's own colour, or pure black on the Black theme.
@@ -530,6 +554,7 @@ fn caption_labels() -> Labels {
 impl Palette {
     pub(crate) fn title_bar(&self, height: Pixels, content: impl IntoElement) -> TitleBar {
         TitleBar {
+            workspace_close: None,
             surface: Surface::Window { background: self.titlebar_bg, text: self.text, hover: self.hover, pressed: self.pressed },
             labels: caption_labels(),
             height,
